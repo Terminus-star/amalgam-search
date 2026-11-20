@@ -117,14 +117,14 @@ pub fn quarantine(dir: &Path) -> Result<()> {
 struct Checksum(u64);
 impl Checksum {
     fn update(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            let word = u64::from_le_bytes(*word);
             self.0 = (self.0 ^ word)
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 .rotate_left(27);
         }
-        for &byte in chunks.remainder() {
+        for &byte in rest {
             self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
         }
         self.0 ^= bytes.len() as u64;
