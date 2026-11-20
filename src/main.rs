@@ -1,11 +1,11 @@
-use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
-use file_minnow::{
+use amalgam_search::{
     config, index,
     query::{self, SearchRequest, Sort},
     service::{self, Request, Runtime},
     store,
 };
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
 use std::{io::Write, path::PathBuf};
 
 #[derive(Parser)]
@@ -167,7 +167,7 @@ fn main() -> Result<()> {
                 let saved = if live { None } else { Some(store::load(&dir)?) };
                 let stdout = std::io::stdout();
                 let mut out = std::io::BufWriter::new(stdout.lock());
-                file_minnow::efu::write_header(&mut out)?;
+                amalgam_search::efu::write_header(&mut out)?;
                 req.limit = 10_000;
                 req.offset = 0;
                 loop {
@@ -183,7 +183,7 @@ fn main() -> Result<()> {
                         }
                     };
                     for e in &page.entries {
-                        writeln!(out, "{}", file_minnow::efu::line(e))?;
+                        writeln!(out, "{}", amalgam_search::efu::line(e))?;
                     }
                     req.offset += page.entries.len();
                     if page.entries.is_empty() || req.offset >= page.total {
@@ -328,10 +328,10 @@ fn main() -> Result<()> {
                 None => query,
             };
             #[cfg(feature = "gui")]
-            file_minnow::ui::run_with_options(
+            amalgam_search::ui::run_with_options(
                 Vec::new(),
                 dir,
-                file_minnow::ui::LaunchOptions {
+                amalgam_search::ui::LaunchOptions {
                     query,
                     ..Default::default()
                 },
@@ -344,10 +344,10 @@ fn main() -> Result<()> {
         }
         Command::Toggle => {
             #[cfg(feature = "gui")]
-            file_minnow::ui::run_with_options(
+            amalgam_search::ui::run_with_options(
                 Vec::new(),
                 dir,
-                file_minnow::ui::LaunchOptions {
+                amalgam_search::ui::LaunchOptions {
                     toggle: true,
                     ..Default::default()
                 },
@@ -368,7 +368,7 @@ fn main() -> Result<()> {
                 other => bail!("Unknown unit {other}: use m, h, d or w"),
             };
             let from = index::now() as i64 - amount.saturating_mul(unit);
-            let changes: Vec<_> = file_minnow::journal::Journal::new(&dir)
+            let changes: Vec<_> = amalgam_search::journal::Journal::new(&dir)
                 .read(from)
                 .into_iter()
                 .take(limit)
@@ -402,7 +402,7 @@ fn main() -> Result<()> {
         }
         Command::SearchProvider => {
             #[cfg(feature = "gui")]
-            file_minnow::search_provider::serve(&dir, custom_dir)?;
+            amalgam_search::search_provider::serve(&dir, custom_dir)?;
             #[cfg(not(feature = "gui"))]
             {
                 let _ = custom_dir;
@@ -425,11 +425,11 @@ fn main() -> Result<()> {
             #[cfg(feature = "gui")]
             {
                 let action = if matches!(command, Command::Quit) {
-                    file_minnow::desktop::WindowAction::Quit
+                    amalgam_search::desktop::WindowAction::Quit
                 } else {
-                    file_minnow::desktop::WindowAction::Status
+                    amalgam_search::desktop::WindowAction::Status
                 };
-                let state = file_minnow::desktop::send_window(&dir, &action)?;
+                let state = amalgam_search::desktop::send_window(&dir, &action)?;
                 println!("{}", serde_json::to_string_pretty(&state)?);
             }
             #[cfg(not(feature = "gui"))]
@@ -445,10 +445,10 @@ fn main() -> Result<()> {
         } => {
             #[cfg(feature = "gui")]
             {
-                file_minnow::ui::run_with_options(
+                amalgam_search::ui::run_with_options(
                     root,
                     dir,
-                    file_minnow::ui::LaunchOptions {
+                    amalgam_search::ui::LaunchOptions {
                         query: search,
                         hidden,
                         ..Default::default()

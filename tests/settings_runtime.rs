@@ -1,4 +1,4 @@
-use file_minnow::{
+use amalgam_search::{
     config::{ConfigStore, IndexConfig, RawPath, RootConfig, Schedule, Settings},
     index,
     service::{self, Request, Runtime, Server},
@@ -195,7 +195,7 @@ fn service_settings_watch_and_concurrent_search() {
     .unwrap();
     assert!(stale.error.is_some());
     drop(server);
-    assert!(!file_minnow::store::socket_path(&dir, "search.sock").exists());
+    assert!(!amalgam_search::store::socket_path(&dir, "search.sock").exists());
 }
 
 #[test]
@@ -259,10 +259,13 @@ fn offline_roots_keep_their_entries_and_added_roots_scan_alone() {
     let drive = temp.path().join("drive");
     fs::create_dir_all(drive.join("photos")).unwrap();
     fs::write(drive.join("photos/holiday.jpg"), b"x").unwrap();
-    settings.index.roots.push(file_minnow::config::RootConfig {
-        keep_offline: true,
-        ..file_minnow::config::RootConfig::new(&drive)
-    });
+    settings
+        .index
+        .roots
+        .push(amalgam_search::config::RootConfig {
+            keep_offline: true,
+            ..amalgam_search::config::RootConfig::new(&drive)
+        });
     let runtime = Runtime::configured(settings, dir, config).unwrap();
     wait(&runtime, |s, _| s.generation > 0);
     let has = |name: &str| {
@@ -306,7 +309,7 @@ fn offline_roots_keep_their_entries_and_added_roots_scan_alone() {
     let mut next = runtime.handle.settings();
     next.index
         .roots
-        .push(file_minnow::config::RootConfig::new(&extra));
+        .push(amalgam_search::config::RootConfig::new(&extra));
     let before = runtime.handle.status().generation;
     runtime.handle.apply_settings(next).unwrap();
     wait(&runtime, |s, _| s.generation > before);
@@ -373,7 +376,7 @@ fn exclusions_and_exceptions_added_while_running() {
 
 #[test]
 fn live_changes_are_recorded_in_the_history() {
-    use file_minnow::journal::{Action, Journal};
+    use amalgam_search::journal::{Action, Journal};
     let (_temp, root, dir, config, settings) = setup();
     let runtime = Runtime::configured(settings, dir.clone(), config).unwrap();
     wait(&runtime, |s, _| s.generation > 0);

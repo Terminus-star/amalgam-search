@@ -1,6 +1,6 @@
 //! Measure an existing index read-only: load time, memory and query latency.
 //! Prints counts and timings only, never file names.
-use file_minnow::{
+use amalgam_search::{
     query::{SearchRequest, Sort, search},
     store,
 };

@@ -1,4 +1,4 @@
-use file_minnow::{
+use amalgam_search::{
     client::Session,
     config::ConfigStore,
     index,
@@ -53,6 +53,6 @@ fn session_starts_service_and_shuts_down_only_its_owner() {
     drop(second);
     assert!(service::request(&dir, &Request::Settings).is_ok());
     drop(owner);
-    assert!(!file_minnow::store::socket_path(&dir, "search.sock").exists());
+    assert!(!amalgam_search::store::socket_path(&dir, "search.sock").exists());
     assert!(ConfigStore::for_data_dir(&dir).path.exists());
 }

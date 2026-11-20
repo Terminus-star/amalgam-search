@@ -1,5 +1,5 @@
 //! Synthetic metadata benchmark; does not enumerate or create user files.
-use file_minnow::{
+use amalgam_search::{
     index::{Entry, Snapshot},
     query::{SearchRequest, Sort, search},
 };
@@ -26,7 +26,7 @@ fn main() {
         ));
     }
     let s = Snapshot {
-        entries: file_minnow::table::Table::from_entries(entries),
+        entries: amalgam_search::table::Table::from_entries(entries),
         generation: 1,
         ..Default::default()
     };

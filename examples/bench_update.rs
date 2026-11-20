@@ -1,6 +1,6 @@
 //! Cost of applying one changed folder to an existing index (read-only:
 //! the folder is re-read, nothing on disk is modified). Prints timings only.
-use file_minnow::{config::IndexConfig, service, store};
+use amalgam_search::{config::IndexConfig, service, store};
 use std::{collections::BTreeSet, os::unix::ffi::OsStringExt, path::PathBuf, time::Instant};
 
 fn main() {
@@ -10,11 +10,11 @@ fn main() {
             .expect("usage: bench_update DATA_DIR"),
     );
     let snapshot = store::load(&dir).expect("load index");
-    let config = IndexConfig::from_roots(&file_minnow::index::root_paths(&snapshot.roots));
+    let config = IndexConfig::from_roots(&amalgam_search::index::root_paths(&snapshot.roots));
     // Pick a folder from the middle of the index as the "changed" one.
     let table = &snapshot.entries;
     let folder = (table.len() / 2..table.len())
-        .find(|i| table.row(*i).kind == file_minnow::index::Kind::Folder)
+        .find(|i| table.row(*i).kind == amalgam_search::index::Kind::Folder)
         .expect("a folder");
     let changed = BTreeSet::from([PathBuf::from(std::ffi::OsString::from_vec(
         table.path(folder),
@@ -25,7 +25,7 @@ fn main() {
     let subtree_rows = table.subtree_end(start, &path) - start;
     // Copy-only cost: splice in nothing, i.e. copy every row once.
     let started = Instant::now();
-    let mut builder = file_minnow::table::Builder::with_capacity(table.len());
+    let mut builder = amalgam_search::table::Builder::with_capacity(table.len());
     builder.copy_range(table, 0, table.len());
     let copied = builder.finish();
     copied.splice_name_order(table, &[(0, table.len(), 0)]);

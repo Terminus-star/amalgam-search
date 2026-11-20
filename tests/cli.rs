@@ -1,4 +1,4 @@
-use file_minnow::{
+use amalgam_search::{
     query::SearchRequest,
     service::{self, Request},
     store,
@@ -23,7 +23,7 @@ fn cli_and_daemon_end_to_end() {
     fs::write(root.join("invoice.pdf"), b"invoice").unwrap();
     fs::write(root.join("notes.txt"), b"notes").unwrap();
     let cache = store::prepare(&t.path().join("cache")).unwrap();
-    let bin = env!("CARGO_BIN_EXE_file-minnow");
+    let bin = env!("CARGO_BIN_EXE_ams");
     let output = Command::new(bin)
         .args(["--data-dir"])
         .arg(&cache)
@@ -52,7 +52,7 @@ fn cli_and_daemon_end_to_end() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let records = file_minnow::efu::read(&output.stdout, &root).unwrap();
+    let records = amalgam_search::efu::read(&output.stdout, &root).unwrap();
     assert_eq!(
         records.len(),
         3,

@@ -1,7 +1,7 @@
 //! Start-up cost: a full walk versus the catch-up from a saved index
 //! (`index::quick_scan`), on a folder you name. Reads the folder only; the
 //! index lives in a temporary directory. Warm cache: run it twice.
-use file_minnow::{config::IndexConfig, index, watch::Watcher};
+use amalgam_search::{config::IndexConfig, index, watch::Watcher};
 use std::{path::PathBuf, time::Instant};
 
 fn main() {

@@ -1,5 +1,5 @@
 [package]
-name = "file-minnow"
+name = "amalgam-search"
 version = "0.9.0"
 edition = "2024"
 description = "Instant file search for Linux: a fast, lightweight Everything alternative with a native GTK UI, live index, global hotkey and tray icon"
@@ -41,7 +41,7 @@ fs2 = "0.4"
 tempfile = "3"
 
 [[bin]]
-name = "file-minnow"
+name = "ams"
 path = "src/main.rs"
 
 [profile.release]

@@ -1,4 +1,4 @@
-use file_minnow::{
+use amalgam_search::{
     index::{self, Entry},
     query::{self, Query, SearchRequest, Sort},
     service, store,
@@ -153,7 +153,7 @@ fn scan_links_names_exclusions_and_persistence() {
 #[test]
 fn deterministic_pagination_and_cancellation() {
     let s = index::Snapshot {
-        entries: file_minnow::table::Table::from_entries(vec![e("c"), e("a"), e("b")]),
+        entries: amalgam_search::table::Table::from_entries(vec![e("c"), e("a"), e("b")]),
         generation: 4,
         ..Default::default()
     };
@@ -175,9 +175,9 @@ fn everything_style_functions_and_folding() {
         Entry::new(path.as_bytes().to_vec(), kind, size, 1_700_000_000).created(created)
     };
     let (f, d) = (index::Kind::File, index::Kind::Folder);
-    let none = file_minnow::table::NO_DATE;
+    let none = amalgam_search::table::NO_DATE;
     let s = index::Snapshot {
-        entries: file_minnow::table::Table::from_entries(vec![
+        entries: amalgam_search::table::Table::from_entries(vec![
             entry("/home", d, 0, none),
             entry("/home/Documente", d, 0, none),
             entry("/home/Documente/Știință.pdf", f, 3000, 1_600_000_000),
@@ -312,7 +312,7 @@ fn content_search_reads_only_candidate_files() {
 fn type_sort_and_type_filters() {
     let entry = |path: &str, kind| Entry::new(path.as_bytes().to_vec(), kind, 1, 1);
     let s = index::Snapshot {
-        entries: file_minnow::table::Table::from_entries(vec![
+        entries: amalgam_search::table::Table::from_entries(vec![
             entry("/d", index::Kind::Folder),
             entry("/d/b.SQL", index::Kind::File),
             entry("/d/a.txt", index::Kind::File),
@@ -487,7 +487,7 @@ fn startup_catch_up_reads_only_changed_folders() {
     for folder in ["", "a", "b", "b/c", "quiet"] {
         set_time(&root.join(folder), long_ago);
     }
-    let config = file_minnow::config::IndexConfig::from_roots(std::slice::from_ref(&root));
+    let config = amalgam_search::config::IndexConfig::from_roots(std::slice::from_ref(&root));
     let mut saved = index::scan_config(&config, &dir, 1, None, &|| false, &|_| {})
         .unwrap()
         .unwrap();
@@ -540,7 +540,7 @@ fn startup_catch_up_reads_only_changed_folders() {
     other.exclude_hidden = !other.exclude_hidden;
     assert_ne!(other.fingerprint(), config.fingerprint());
     let mut scheduled = config.clone();
-    scheduled.roots[0].schedule = file_minnow::config::Schedule::Never;
+    scheduled.roots[0].schedule = amalgam_search::config::Schedule::Never;
     assert_eq!(scheduled.fingerprint(), config.fingerprint());
 }
 
@@ -599,7 +599,7 @@ fn duplicates_by_name_size_and_contents() {
 
 #[test]
 fn file_lists_are_indexed_under_a_folder() {
-    use file_minnow::config::{IndexConfig, RootConfig};
+    use amalgam_search::config::{IndexConfig, RootConfig};
     let temp = tempfile::tempdir().unwrap();
     let cache = store::prepare(&temp.path().join("cache")).unwrap();
     let list = temp.path().join("nas.efu");
@@ -618,7 +618,7 @@ fn file_lists_are_indexed_under_a_folder() {
         ..IndexConfig::default()
     };
     config.validate().unwrap();
-    let scan = |previous: Option<&file_minnow::table::Table>| {
+    let scan = |previous: Option<&amalgam_search::table::Table>| {
         index::scan_config_watched(&config, &cache, 1, None, previous, &|| false, &|_| {}, None)
             .unwrap()
             .unwrap()
