@@ -25,18 +25,13 @@ __pycache__/
 # Old clone of the code now at the root; delete the folder, then this line
 /fork/
 
-# Read-only reference clones (their own git repos) and recreatable downloads
-/scratch/ref/
-/scratch/*/target/
-/scratch/file-minnow-0.9.0/
-/scratch/migrate-test/
-/scratch/pkg-test/
-/scratch/apache-license/
+# Private scratch space: test data, index copies, logs, prototypes. Never part of the project.
+/scratch/
 *.tar.gz
-
-# Not part of this project
-/scratch/ping-sweep.sh
 
 # Local notes, kept out of the repository
 /docs/safe-to-delete.md
 /docs/learning-notes.md
+/docs/plan-github-publish.md
+/search-amalgam-handoff.md
+/AGENTS.md
