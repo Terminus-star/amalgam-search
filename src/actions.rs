@@ -129,19 +129,39 @@ fn system_dirs(variable: &str, fallback: &str) -> Vec<PathBuf> {
         .map(PathBuf::from)
         .collect()
 }
-/// Data directories in XDG order: the user's first.
-fn data_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = home_dir("XDG_DATA_HOME", ".local/share")
-        .into_iter()
-        .collect();
-    dirs.extend(system_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
-    dirs
+/// The XDG folders file managers keep actions and scripts in. Read once from
+/// the environment; tests build one directly so they never change it.
+struct Dirs {
+    user_data: Option<PathBuf>,
+    system_data: Vec<PathBuf>,
+    user_config: Option<PathBuf>,
+    system_config: Vec<PathBuf>,
 }
-/// Configuration directories in XDG order: the user's first.
-fn config_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = home_dir("XDG_CONFIG_HOME", ".config").into_iter().collect();
-    dirs.extend(system_dirs("XDG_CONFIG_DIRS", "/etc/xdg"));
-    dirs
+impl Dirs {
+    fn from_env() -> Self {
+        Self {
+            user_data: home_dir("XDG_DATA_HOME", ".local/share"),
+            system_data: system_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+            user_config: home_dir("XDG_CONFIG_HOME", ".config"),
+            system_config: system_dirs("XDG_CONFIG_DIRS", "/etc/xdg"),
+        }
+    }
+    /// Data directories in XDG order: the user's first.
+    fn data(&self) -> Vec<PathBuf> {
+        self.user_data
+            .iter()
+            .chain(&self.system_data)
+            .cloned()
+            .collect()
+    }
+    /// Configuration directories in XDG order: the user's first.
+    fn config(&self) -> Vec<PathBuf> {
+        self.user_config
+            .iter()
+            .chain(&self.system_config)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Locale names to try for `Key[locale]`, most specific first.
@@ -885,11 +905,14 @@ fn layered(
 /// The custom actions for this file manager (every format when unknown),
 /// ordered by file name within each format.
 pub fn load(manager: Manager) -> Vec<Action> {
+    load_in(&Dirs::from_env(), manager)
+}
+fn load_in(dirs: &Dirs, manager: Manager) -> Vec<Action> {
     let all = manager == Manager::Other;
     let mut actions = Vec::new();
     if all || manager == Manager::Nemo {
         actions.extend(layered(
-            &data_dirs(),
+            &dirs.data(),
             "nemo/actions",
             "nemo_action",
             |path, text, _| {
@@ -901,7 +924,8 @@ pub fn load(manager: Manager) -> Vec<Action> {
     }
     if all || manager == Manager::Thunar {
         // Thunar reads the user's file, or the system default when absent.
-        if let Some(text) = config_dirs()
+        if let Some(text) = dirs
+            .config()
             .iter()
             .find_map(|d| std::fs::read_to_string(d.join("Thunar/uca.xml")).ok())
         {
@@ -909,9 +933,9 @@ pub fn load(manager: Manager) -> Vec<Action> {
         }
     }
     if all || manager == Manager::Dolphin {
-        let dirs = data_dirs();
+        let data = dirs.data();
         for folder in ["kio/servicemenus", "kservices5/ServiceMenus"] {
-            actions.extend(layered(&dirs, folder, "desktop", |path, text, user| {
+            actions.extend(layered(&data, folder, "desktop", |path, text, user| {
                 // Like KDE, a user's service menu runs only when it is executable.
                 use std::os::unix::fs::PermissionsExt;
                 let executable = path
@@ -937,15 +961,17 @@ pub struct Script {
 }
 
 pub fn scripts(manager: Manager) -> Vec<Script> {
+    scripts_in(&Dirs::from_env(), manager)
+}
+fn scripts_in(dirs: &Dirs, manager: Manager) -> Vec<Script> {
     use std::os::unix::fs::PermissionsExt;
     let mut out = Vec::new();
-    let data = home_dir("XDG_DATA_HOME", ".local/share");
-    let config = home_dir("XDG_CONFIG_HOME", ".config");
+    let (data, config) = (&dirs.user_data, &dirs.user_config);
     let all = manager == Manager::Other;
     for (dir, folder, prefix, owner) in [
-        (&data, "nemo/scripts", "NEMO", Manager::Nemo),
-        (&data, "nautilus/scripts", "NAUTILUS", Manager::Nautilus),
-        (&config, "caja/scripts", "CAJA", Manager::Caja),
+        (data, "nemo/scripts", "NEMO", Manager::Nemo),
+        (data, "nautilus/scripts", "NAUTILUS", Manager::Nautilus),
+        (config, "caja/scripts", "CAJA", Manager::Caja),
     ] {
         if !(all || manager == owner) {
             continue;
@@ -1323,27 +1349,36 @@ mod tests {
             .unwrap();
             std::fs::write(dir.join("notes.txt"), "").unwrap();
         }
-        // SAFETY: this is the only test that reads or writes these variables.
-        unsafe {
-            std::env::set_var("XDG_DATA_HOME", &user);
-            std::env::set_var("XDG_DATA_DIRS", &system);
-            std::env::set_var("XDG_CONFIG_HOME", &config);
-            std::env::set_var("XDG_CONFIG_DIRS", temp.path().join("none"));
-        }
-        let names =
-            |manager| -> Vec<String> { load(manager).into_iter().map(|a| a.name).collect() };
+        // Folders passed in, not set in the environment: other tests use GLib,
+        // which reads XDG_DATA_DIRS to find the MIME database and image loaders.
+        let dirs = Dirs {
+            user_data: Some(user),
+            system_data: vec![system],
+            user_config: Some(config),
+            system_config: vec![temp.path().join("none")],
+        };
+        let names = |manager| -> Vec<String> {
+            load_in(&dirs, manager)
+                .into_iter()
+                .map(|a| a.name)
+                .collect()
+        };
         assert_eq!(names(Manager::Nemo), ["User A", "System B"]);
         assert_eq!(names(Manager::Thunar), ["Thunar one"]);
         assert_eq!(names(Manager::Dolphin), ["KDE system", "KDE user", "KDE 5"]);
         assert!(names(Manager::Nautilus).is_empty());
         assert_eq!(names(Manager::Other).len(), 6);
-        let scripts_of =
-            |manager| -> Vec<&str> { scripts(manager).into_iter().map(|s| s.manager).collect() };
+        let scripts_of = |manager| -> Vec<&str> {
+            scripts_in(&dirs, manager)
+                .into_iter()
+                .map(|s| s.manager)
+                .collect()
+        };
         assert_eq!(scripts_of(Manager::Nemo), ["NEMO"]);
         assert_eq!(scripts_of(Manager::Caja), ["CAJA"]);
         assert!(scripts_of(Manager::Thunar).is_empty());
         assert_eq!(scripts_of(Manager::Other), ["NEMO", "CAJA"]);
-        let script = scripts(Manager::Nemo).pop().unwrap();
+        let script = scripts_in(&dirs, Manager::Nemo).pop().unwrap();
         assert_eq!(script.name, "Resize__it");
         let env = script.environment(&[item("/d/x y", false, "")]);
         assert_eq!(env[0].1, "/d/x y\n");
