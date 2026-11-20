@@ -1,3 +1,27 @@
+# Build output
+/target/
+/dist/
+
+# Local development tools (GTK SDK, Xvfb) and test/benchmark output
+/.dev/
+/artifacts/
+/work/
+__pycache__/
+*.pyc
+
+# Editor and assistant settings
+/.claude/
+/.vscode/
+/.idea/
+*.swp
+*~
+
+# Snap builds
+/parts/
+/stage/
+/prime/
+/*.snap
+
 # Old clone of the code now at the root; delete the folder, then this line
 /fork/
 
