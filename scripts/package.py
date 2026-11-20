@@ -65,7 +65,8 @@ with tempfile.TemporaryDirectory(prefix='amalgam-search-package-') as temp:
     put(ROOT / 'packaging/amalgam-search-krunner.desktop', 'usr/share/krunner/dbusplugins/amalgam-search.desktop')
     put(ROOT / 'packaging/io.github.terminus_star.Amalgam.SearchProvider.service', 'usr/share/dbus-1/services/io.github.terminus_star.Amalgam.SearchProvider.service')
     put(ROOT / 'packaging/amalgam-search-autostart.desktop', 'usr/share/doc/amalgam-search/amalgam-search-autostart.desktop')
-    put(ROOT / 'LICENSE', 'usr/share/doc/amalgam-search/copyright')
+    # Debian wants one copyright file: both licences, either of which applies.
+    (stage / 'usr/share/doc/amalgam-search/copyright').write_text('Licensed under either of the MIT or the Apache 2.0 licence below, at your option.\n\n' + (ROOT / 'LICENSE-MIT').read_text() + '\n' + (ROOT / 'LICENSE-APACHE').read_text())
     put(ROOT / 'docs/manual.md', 'usr/share/doc/amalgam-search/README.md')
     if (ROOT / 'docs/install.md').exists():
         put(ROOT / 'docs/install.md', 'usr/share/doc/amalgam-search/install.md')

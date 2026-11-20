@@ -24,7 +24,7 @@ description: |
   right-click actions, use the .deb or the portable archive from GitHub.
 grade: stable
 confinement: strict
-license: MIT
+license: MIT OR Apache-2.0
 website: https://github.com/Terminus-star/amalgam-search
 source-code: https://github.com/Terminus-star/amalgam-search
 issues: https://github.com/Terminus-star/amalgam-search/issues

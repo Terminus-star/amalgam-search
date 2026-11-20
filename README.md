@@ -104,7 +104,8 @@ The desktop integration tests run on a private X server and D-Bus session; see
 
 ## Licence
 
-MIT; see [LICENSE](LICENSE), which carries the copyright notices.
+Licensed under either of [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your
+option.
 
 Amalgam Search is not affiliated with or endorsed by voidtools. "Everything" is the name
 of voidtools' Windows search tool and is mentioned only to describe what this is similar to.
