@@ -83,6 +83,8 @@ pub struct Table {
     rows: Vec<Row>,
     name_order: OnceLock<Vec<u32>>,
     folded: OnceLock<Folded>,
+    /// Recent `fuzzy:` hits on this table, so the next keystroke rescans less.
+    fuzzy: crate::query::FuzzyMemo,
 }
 
 /// Folded forms (see `fold`) of the names that contain non-ASCII bytes,
@@ -541,7 +543,11 @@ impl Table {
             rows,
             name_order: OnceLock::new(),
             folded: OnceLock::new(),
+            fuzzy: Default::default(),
         }
+    }
+    pub(crate) fn fuzzy_memo(&self) -> &crate::query::FuzzyMemo {
+        &self.fuzzy
     }
 }
 

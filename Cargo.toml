@@ -30,6 +30,8 @@ inotify = { version = "0.11", default-features = false }
 libc = "0.2"
 regex = "1"
 memchr = "2"
+# fuzzy: scoring (SIMD Smith-Waterman, MIT, no dependencies of its own).
+frizbee = "0.13"
 unicode-normalization = "0.1"
 globset = "0.4"
 serde = { version = "1", features = ["derive"] }

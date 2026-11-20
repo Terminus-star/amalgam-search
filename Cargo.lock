@@ -12,6 +12,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "amalgam-search"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "ashpd",
+ "async-channel",
+ "async-io",
+ "chrono",
+ "clap",
+ "frizbee",
+ "fs2",
+ "futures-lite",
+ "gio",
+ "globset",
+ "gtk",
+ "inotify",
+ "ksni",
+ "libc",
+ "memchr",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "unicode-normalization",
+ "walkdir",
+ "x11rb",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -502,38 +531,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "amalgam-search"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "ashpd",
- "async-channel",
- "async-io",
- "chrono",
- "clap",
- "fs2",
- "futures-lite",
- "gio",
- "globset",
- "gtk",
- "inotify",
- "ksni",
- "libc",
- "memchr",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "unicode-normalization",
- "walkdir",
- "x11rb",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
+
+[[package]]
+name = "frizbee"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19435f276a44d90570cb403d22fbe4b20c80eabc134f718d6ec0ae888eb47edc"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "fs2"

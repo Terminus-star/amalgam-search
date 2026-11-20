@@ -6,7 +6,9 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug)]
 enum Expr {
@@ -64,6 +66,17 @@ enum Expr {
     Content {
         needle: Needle,
         case: bool,
+    },
+    /// `fuzzy:<text>` names that contain the text's characters in order
+    /// (frizbee's Smith-Waterman, no typos); accent- and case-insensitive
+    /// unless `case:`. Its score orders results under `Sort::Relevance`.
+    /// Fewer than 2 characters match nothing, so typing the first letter
+    /// does not scan every name.
+    Fuzzy {
+        needle: Needle,
+        case: bool,
+        /// Filled from a [`FuzzyCache`] before evaluation, if the caller has one.
+        hits: Option<Arc<Bits>>,
     },
 }
 /// What `dupe:` compares: `dupe:` and `dupe:name` the name, `dupe:size`
@@ -240,6 +253,10 @@ impl Needle {
             raw: text.as_bytes().into(),
             folded: fold(text.as_bytes()).into(),
         }
+    }
+    /// Whether a `fuzzy:` needle is under 2 characters, so it matches nothing.
+    fn too_short_for_fuzzy(&self) -> bool {
+        String::from_utf8_lossy(&self.raw).chars().nth(1).is_none()
     }
     /// The bytes compared against unfolded text: exact for `case:`,
     /// otherwise the folded form (which the scanner compares ignoring ASCII case).
@@ -610,6 +627,16 @@ fn term(input: &str, literal: bool) -> Result<Expr> {
                     case,
                 });
             }
+            if let Some(s) = text.strip_prefix("fuzzy:") {
+                if path {
+                    bail!("fuzzy: matches file names only; remove path:");
+                }
+                return Ok(Expr::Fuzzy {
+                    needle: Needle::new(s),
+                    case,
+                    hits: None,
+                });
+            }
             if let Some((_, _, extensions)) = TYPE_FILTERS.iter().find(|(_, m, _)| *m == text) {
                 return Ok(Expr::Ext(
                     extensions
@@ -783,6 +810,252 @@ fn contains_bytes(hay: &[u8], needle: &[u8], case: bool, whole: bool) -> bool {
 fn contains(hay: &[u8], needle: &Needle, case: bool, whole: bool) -> bool {
     contains_bytes(hay, needle.bytes(case), case, whole)
         || (!case && !hay.is_ascii() && contains_bytes(&fold(hay), &needle.folded, false, whole))
+}
+/// The text `fuzzy:` scores for a name: as stored for `case:` and ASCII
+/// names, otherwise folded like plain words, so accents never block a match.
+fn fuzzy_text(name: &[u8], case: bool) -> std::borrow::Cow<'_, [u8]> {
+    if case || name.is_ascii() {
+        name.into()
+    } else {
+        fold(name).into()
+    }
+}
+fn fuzzy_matcher(needle: &Needle, case: bool) -> frizbee::Matcher {
+    let casing = if case {
+        frizbee::CaseMatching::Respect
+    } else {
+        frizbee::CaseMatching::Ignore
+    };
+    // Index order: callers set bits or pick a page themselves, so frizbee
+    // need not sort each batch by score.
+    let config = frizbee::Config::default()
+        .casing(casing)
+        .sort(frizbee::SortStrategy::IndexAsc);
+    frizbee::Matcher::new(
+        String::from_utf8_lossy(needle.bytes(case)).as_ref(),
+        &config,
+    )
+}
+/// frizbee's score for `text`, or `None` unless all the needle's characters
+/// appear in it in order. Non-UTF-8 bytes become U+FFFD, which matches nothing.
+fn fuzzy_score(matcher: &mut frizbee::Matcher, text: &[u8]) -> Option<u16> {
+    matcher
+        .match_one(String::from_utf8_lossy(text).as_ref(), 0)
+        .map(|m| m.score)
+}
+/// The most threads one search may use; 0 means all cores but one.
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Caps the threads each search uses in this process (`ams search --threads`);
+/// 0 restores the default, all cores but one.
+pub fn set_threads(threads: usize) {
+    THREADS.store(threads, Ordering::Relaxed);
+}
+fn scan_threads() -> usize {
+    match THREADS.load(Ordering::Relaxed) {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1)),
+        n => n,
+    }
+}
+/// Items a scan thread claims at a time and hands frizbee as one batch.
+const FUZZY_BATCH: usize = 4096;
+/// The items `k` in `0..count` whose `text(k)` matches, with their scores, in
+/// no particular order; `text` returns `None` for items to skip. Runs on all
+/// but one core, like fzf and frizbee, each thread claiming the next batch.
+/// Only the calling thread runs `cancel`, so it need not be `Sync`; the others
+/// stop at their next batch when it fires.
+fn fuzzy_scan<'t>(
+    matcher: &frizbee::Matcher,
+    count: usize,
+    text: &(dyn Fn(usize) -> Option<&'t [u8]> + Sync),
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<(usize, u16)>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let work = |cancel: &dyn Fn() -> bool| {
+        let mut matcher = matcher.clone();
+        let (mut hits, mut batch, mut items) = (Vec::new(), Vec::new(), Vec::new());
+        while !stop.load(Relaxed) {
+            if cancel() {
+                stop.store(true, Relaxed);
+                break;
+            }
+            let start = next.fetch_add(FUZZY_BATCH, Relaxed);
+            if start >= count {
+                break;
+            }
+            batch.clear();
+            items.clear();
+            for k in start..count.min(start + FUZZY_BATCH) {
+                let Some(t) = text(k) else { continue };
+                match std::str::from_utf8(t) {
+                    Ok(s) => {
+                        batch.push(s);
+                        items.push(k);
+                    }
+                    // Rare names that are not UTF-8 take the slow path alone.
+                    Err(_) => hits.extend(fuzzy_score(&mut matcher, t).map(|s| (k, s))),
+                }
+            }
+            let found = matcher.match_list(&batch);
+            hits.extend(found.iter().map(|m| (items[m.index as usize], m.score)));
+        }
+        hits
+    };
+    let threads = scan_threads().clamp(1, count.div_ceil(FUZZY_BATCH).max(1));
+    let hits = std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads).map(|_| s.spawn(|| work(&|| false))).collect();
+        let mut hits = work(cancel);
+        for other in others {
+            hits.extend(other.join().expect("fuzzy scan thread panicked"));
+        }
+        hits
+    });
+    if stop.load(Relaxed) {
+        bail!("Query cancelled");
+    }
+    Ok(hits)
+}
+
+/// The text `fuzzy:` matches for a row: the name as stored for `case:` and
+/// ASCII names, otherwise its copy in `folded` (the table's folded names).
+fn fuzzy_row_text<'t>(
+    table: &'t Table,
+    folded: &'t crate::table::Folded,
+    row: u32,
+    case: bool,
+) -> Option<&'t [u8]> {
+    let name = table.name(row as usize);
+    if case || name.is_ascii() {
+        return Some(name);
+    }
+    let k = folded.rows.binary_search(&row).ok()?;
+    Some(folded.get(k))
+}
+/// The rows whose names match `needle`: all of them, or only those in
+/// `within` (the hits of a needle this one extends).
+fn fuzzy_bits(
+    table: &Table,
+    needle: &Needle,
+    case: bool,
+    within: Option<&Bits>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Bits> {
+    let mut bits = Bits::zeros(table.len());
+    if needle.too_short_for_fuzzy() {
+        return Ok(bits);
+    }
+    let matcher = fuzzy_matcher(needle, case);
+    if let Some(within) = within {
+        let rows: Vec<u32> = within.ones_iter().map(|i| i as u32).collect();
+        let folded = table.folded();
+        let text = |k: usize| fuzzy_row_text(table, folded, rows[k], case);
+        for (k, _) in fuzzy_scan(&matcher, rows.len(), &text, cancel)? {
+            bits.set(rows[k] as usize);
+        }
+        return Ok(bits);
+    }
+    // Every row: ASCII names as stored, then (unless `case:`) the folded
+    // copies of the others, two passes with no lookups.
+    let names = |i| {
+        let name = table.name(i);
+        (case || name.is_ascii()).then_some(name)
+    };
+    for (i, _) in fuzzy_scan(&matcher, table.len(), &names, cancel)? {
+        bits.set(i);
+    }
+    if !case {
+        let folded = table.folded();
+        let text = |k| Some(folded.get(k));
+        for (k, _) in fuzzy_scan(&matcher, folded.len(), &text, cancel)? {
+            bits.set(folded.rows[k] as usize);
+        }
+    }
+    Ok(bits)
+}
+
+/// A table's recent `fuzzy:` hits. Typing a letter makes a needle that
+/// contains the previous one's characters in order, so every name it matches
+/// matched the previous one too: only those hits are scanned again (fzf's
+/// per-query cache). This holds because frizbee, with no typos allowed,
+/// matches exactly the names that contain the needle's characters in order.
+/// Living in the [`Table`], the hits can only ever be for that table; a copy
+/// of the table starts empty.
+#[derive(Default)]
+pub(crate) struct FuzzyMemo {
+    cache: Mutex<FuzzyCache>,
+}
+impl Clone for FuzzyMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl std::fmt::Debug for FuzzyMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FuzzyMemo")
+    }
+}
+impl FuzzyMemo {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FuzzyCache> {
+        // A panic mid-update leaves at worst a stale entry list, still valid.
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+#[derive(Default)]
+struct FuzzyCache {
+    /// Oldest first.
+    recent: VecDeque<CachedFuzzy>,
+}
+struct CachedFuzzy {
+    needle: Vec<u8>,
+    case: bool,
+    count: usize,
+    hits: Arc<Bits>,
+}
+impl FuzzyCache {
+    /// Needles kept: enough for backspacing over a few letters, about
+    /// 0.5 MB each on a 3.9M-entry index.
+    const KEEP: usize = 8;
+    /// The cached hits for `needle`, or else the smallest cached set that
+    /// must contain them (`exact` says which).
+    fn best(&self, needle: &[u8], case: bool) -> Option<(Arc<Bits>, bool)> {
+        if let Some(c) = self
+            .recent
+            .iter()
+            .find(|c| c.case == case && c.needle == needle)
+        {
+            return Some((c.hits.clone(), true));
+        }
+        // Only ASCII needles: frizbee compares those byte for byte, so
+        // "bytes in order" is exactly its rule.
+        if !needle.is_ascii() {
+            return None;
+        }
+        self.recent
+            .iter()
+            .filter(|c| c.case == case && c.needle.is_ascii() && subsequence(&c.needle, needle))
+            .min_by_key(|c| c.count)
+            .map(|c| (c.hits.clone(), false))
+    }
+    fn remember(&mut self, needle: Vec<u8>, case: bool, hits: Arc<Bits>) {
+        self.recent
+            .retain(|c| !(c.case == case && c.needle == needle));
+        if self.recent.len() == Self::KEEP {
+            self.recent.pop_front();
+        }
+        let count = hits.count();
+        self.recent.push_back(CachedFuzzy {
+            needle,
+            case,
+            count,
+            hits,
+        });
+    }
+}
+/// Whether `short`'s bytes all appear in `long`, in order.
+fn subsequence(short: &[u8], long: &[u8]) -> bool {
+    let mut rest = long.iter();
+    short.iter().all(|b| rest.any(|l| l == b))
 }
 
 /// What a query can ask about one entry, whether it is a materialized
@@ -1007,12 +1280,58 @@ impl Expr {
                     file_contains(&path, size, needle, *case, &mut Vec::new())
                 }
             }
+            Self::Fuzzy { needle, case, .. } => {
+                if needle.too_short_for_fuzzy() {
+                    return false;
+                }
+                let mut matcher = fuzzy_matcher(needle, *case);
+                fuzzy_score(&mut matcher, &fuzzy_text(e.name(), *case)).is_some()
+            }
         }
     }
     /// Terms evaluated after the others of an AND, on their results:
     /// reading files is slow, and duplicates are among those results.
     fn evaluated_last(&self) -> bool {
         matches!(self, Self::Content { .. } | Self::Dupe(_))
+    }
+    /// The `fuzzy:` terms whose scores rank a result (not those under `!`).
+    fn fuzzy_terms<'a>(&'a self, out: &mut Vec<(&'a Needle, bool)>) {
+        match self {
+            Self::And(v) | Self::Or(v) => v.iter().for_each(|x| x.fuzzy_terms(out)),
+            Self::Fuzzy { needle, case, .. } if !needle.too_short_for_fuzzy() => {
+                out.push((needle, *case));
+            }
+            _ => {}
+        }
+    }
+    /// Gives every `fuzzy:` term its hits through the table's memo, scanning
+    /// only an earlier needle's hits when it can. The lock is held only to
+    /// look up and to store, never while scanning, so searches overlap.
+    fn fill_fuzzy(&mut self, table: &Table, cancel: &dyn Fn() -> bool) -> Result<()> {
+        match self {
+            Self::And(v) | Self::Or(v) => {
+                for x in v {
+                    x.fill_fuzzy(table, cancel)?;
+                }
+            }
+            Self::Not(x) => x.fill_fuzzy(table, cancel)?,
+            Self::Fuzzy { needle, case, hits } if !needle.too_short_for_fuzzy() => {
+                let memo = table.fuzzy_memo();
+                let key = needle.bytes(*case).to_vec();
+                let found = memo.lock().best(&key, *case);
+                let bits = match found {
+                    Some((bits, true)) => bits,
+                    Some((within, false)) => {
+                        Arc::new(fuzzy_bits(table, needle, *case, Some(&within), cancel)?)
+                    }
+                    None => Arc::new(fuzzy_bits(table, needle, *case, None, cancel)?),
+                };
+                memo.lock().remember(key, *case, bits.clone());
+                *hits = Some(bits);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 /// Files have a size; folders carry the total of the files inside them.
@@ -1024,9 +1343,16 @@ fn name_is(name: &[u8], needle: &Needle) -> bool {
     name.eq_ignore_ascii_case(&needle.folded) || (!name.is_ascii() && fold(name) == *needle.folded)
 }
 /// One bit per table row.
+#[derive(Clone)]
 struct Bits {
     words: Vec<u64>,
     len: usize,
+}
+impl std::fmt::Debug for Bits {
+    // A summary: printing every word of a 3.9M-row table is no help.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Bits({} of {})", self.count(), self.len)
+    }
 }
 impl Bits {
     fn zeros(len: usize) -> Self {
@@ -1396,6 +1722,10 @@ impl Expr {
                 duplicates(table, rows, *by, cancel)?
             }
             Self::Empty => per_row(&mut |i| table.is_empty_folder(i))?,
+            Self::Fuzzy { needle, case, hits } => match hits {
+                Some(hits) => Bits::clone(hits),
+                None => fuzzy_bits(table, needle, *case, None, cancel)?,
+            },
             Self::Parent { dirs, .. } => per_row(&mut |i| {
                 let dir = table.row(i).dir;
                 dir != NO_DIR && dirs.get(dir as usize) == Some(&true)
@@ -1489,6 +1819,8 @@ pub enum Sort {
     Created,
     /// The number of entries inside a folder.
     Items,
+    /// Best `fuzzy:` score first; ties in name order.
+    Relevance,
 }
 /// The extension of a file name (after the last dot; none for `.hidden`).
 pub fn extension(name: &[u8]) -> &[u8] {
@@ -1536,6 +1868,7 @@ pub fn search(
     let table = &snapshot.entries;
     let mut query = Query::parse(&request.query)?;
     query.0.prepare(table);
+    query.0.fill_fuzzy(table, &cancelled)?;
     let limit = request.limit.min(10_000);
     let bits = match query.0 {
         Expr::All => None,
@@ -1576,6 +1909,89 @@ pub fn search(
                     .skip(request.offset)
                     .take(limit)
                     .collect()
+            }
+            Sort::Relevance => {
+                let mut terms = Vec::new();
+                query.0.fuzzy_terms(&mut terms);
+                let hits: Vec<u32> = match &bits {
+                    Some(bits) => bits.ones_iter().map(|i| i as u32).collect(),
+                    None => (0..table.len() as u32).collect(),
+                };
+                // Only hits are scored: the other terms already ruled the rest
+                // out. Each term scores them in one parallel pass, reading the
+                // folded copy of non-ASCII names rather than folding again.
+                let mut scored: Vec<(i64, u32)> = hits.iter().map(|&i| (0, i)).collect();
+                let folded = table.folded();
+                for (needle, case) in terms {
+                    let text = |k: usize| fuzzy_row_text(table, folded, hits[k], case);
+                    let matcher = fuzzy_matcher(needle, case);
+                    for (k, score) in fuzzy_scan(&matcher, hits.len(), &text, &cancelled)? {
+                        scored[k].0 += i64::from(score);
+                    }
+                }
+                let compare = |a: &(i64, u32), b: &(i64, u32)| {
+                    let order =
+                        b.0.cmp(&a.0)
+                            .then_with(|| {
+                                crate::table::name_cmp(
+                                    table.name(a.1 as usize),
+                                    table.name(b.1 as usize),
+                                )
+                            })
+                            .then(a.1.cmp(&b.1));
+                    if request.descending {
+                        order.reverse()
+                    } else {
+                        order
+                    }
+                };
+                let needed = request.offset.saturating_add(limit).min(total);
+                if scored.len() > 65_536 {
+                    // Many hits share a score, so comparing names would cost
+                    // most of the query. Like fzf, pack the order into one
+                    // integer instead: score, then the position in the cached
+                    // name order (`name_cmp`, ties by row, as `compare`).
+                    let order = table.name_order();
+                    let mut rank = vec![0u32; table.len()];
+                    for (position, &row) in order.iter().enumerate() {
+                        rank[row as usize] = position as u32;
+                    }
+                    // Inverting every bit reverses the order for `descending`.
+                    let flip = if request.descending { u64::MAX } else { 0 };
+                    let mut keys: Vec<u64> = scored
+                        .iter()
+                        .map(|&(score, row)| {
+                            // Signed scores to unsigned in the same order,
+                            // highest first.
+                            let score = score.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+                            let high = u32::MAX - ((score as i32 as u32) ^ 0x8000_0000);
+                            let key = (u64::from(high) << 32) | u64::from(rank[row as usize]);
+                            key ^ flip
+                        })
+                        .collect();
+                    if needed < keys.len() {
+                        keys.select_nth_unstable(needed);
+                        keys.truncate(needed);
+                    }
+                    keys.sort_unstable();
+                    keys.into_iter()
+                        .skip(request.offset)
+                        .take(limit)
+                        .map(|key| order[((key ^ flip) as u32) as usize])
+                        .collect()
+                } else {
+                    if needed < scored.len() {
+                        scored.select_nth_unstable_by(needed, compare);
+                        scored.truncate(needed);
+                    }
+                    scored.sort_unstable_by(compare);
+                    scored
+                        .into_iter()
+                        .skip(request.offset)
+                        .take(limit)
+                        .map(|(_, i)| i)
+                        .collect()
+                }
             }
             Sort::Size | Sort::Modified | Sort::Type | Sort::Created | Sort::Items => {
                 let mut hits: Vec<u32> = match &bits {
@@ -1753,6 +2169,185 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fuzzy_terms_rank_by_relevance() {
+        let entries = [
+            "/p/scripts/fm-fzf",
+            "/p/firmware/fmt-fuzz.c",
+            "/p/a/fmfzf.txt",
+            "/p/Știință.txt",
+            "/p/readme.md",
+        ]
+        .iter()
+        .map(|p| Entry::new(p.as_bytes().to_vec(), Kind::File, 1, 1_700_000_000))
+        .collect();
+        let snapshot = Snapshot {
+            entries: Table::from_entries(entries).into(),
+            ..Default::default()
+        };
+        let names = |query: &str| -> Vec<String> {
+            let request = SearchRequest {
+                query: query.into(),
+                sort: Sort::Relevance,
+                ..Default::default()
+            };
+            search(&snapshot, &request, None)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|e| String::from_utf8_lossy(e.name()).into_owned())
+                .collect()
+        };
+        // A contiguous match outranks one with a gap; non-matches are left out.
+        assert_eq!(names("fuzzy:fmfzf"), ["fmfzf.txt", "fm-fzf"]);
+        assert_eq!(names("fuzzy:stnt"), ["Știință.txt"]);
+        // Under 2 characters: no error while typing, and no results.
+        assert!(names("fuzzy:").is_empty());
+        assert!(names("fuzzy:e").is_empty());
+        assert!(names("fuzzy:ș").is_empty());
+        assert_eq!(names("fuzzy:șț"), ["Știință.txt"]);
+        assert!(Query::parse("path:fuzzy:xy").is_err());
+    }
+
+    #[test]
+    fn parallel_fuzzy_pages_match_a_brute_force_ranking() {
+        // Enough rows for many scan batches and for the packed-key ordering
+        // (`et`: over 65,536 hits; `nte`: under). Names repeat, need folding,
+        // or differ only in case, accents or numbers, where `name_cmp` falls
+        // back to bytes and then rows.
+        let words = [
+            "note", "Netbook", "été", "settings", "beta", "zzz", "Note", "NOTE", "nöte", "notE",
+            "note2", "note10",
+        ];
+        let entries = (0..80_000)
+            .map(|i| {
+                let path = format!("/d/{}/{}-{}.txt", i % 97, words[i % words.len()], i % 5_000);
+                Entry::new(path.into_bytes(), Kind::File, 1, 1_700_000_000)
+            })
+            .collect();
+        let snapshot = Snapshot {
+            entries: Table::from_entries(entries).into(),
+            ..Default::default()
+        };
+        let table = &snapshot.entries;
+        for (needle, descending) in [
+            ("et", false),
+            ("et", true),
+            ("nte", false),
+            ("nte", true),
+            ("ntbk", false),
+        ] {
+            let mut matcher = fuzzy_matcher(&Needle::new(needle), false);
+            let mut expected: Vec<(u16, usize)> = (0..table.len())
+                .filter_map(|i| {
+                    let score = fuzzy_score(&mut matcher, &fuzzy_text(table.name(i), false))?;
+                    Some((score, i))
+                })
+                .collect();
+            expected.sort_by(|a, b| {
+                let order = b.0.cmp(&a.0).then_with(|| {
+                    crate::table::name_cmp(table.name(a.1), table.name(b.1)).then(a.1.cmp(&b.1))
+                });
+                if descending { order.reverse() } else { order }
+            });
+            let request = SearchRequest {
+                query: format!("fuzzy:{needle}"),
+                sort: Sort::Relevance,
+                descending,
+                offset: 50,
+                limit: 100,
+                ..Default::default()
+            };
+            let response = search(&snapshot, &request, None).unwrap();
+            assert_eq!(response.total, expected.len(), "{needle}");
+            let want: Vec<Vec<u8>> = expected[50..150]
+                .iter()
+                .map(|&(_, i)| table.path(i))
+                .collect();
+            let got: Vec<Vec<u8>> = response.entries.iter().map(|e| e.path.to_vec()).collect();
+            assert_eq!(got, want, "{needle} descending={descending}");
+        }
+    }
+
+    #[test]
+    fn fuzzy_cache_gives_the_same_results_as_a_full_scan() {
+        let words = [
+            "learning-notes",
+            "LNotes",
+            "lemon",
+            "été-noté",
+            "notes",
+            "zzz",
+        ];
+        let snapshot_of = |table: Table| Snapshot {
+            entries: table.into(),
+            ..Default::default()
+        };
+        let entries = (0..20_000)
+            .map(|i| {
+                let path = format!("/d/{}/{}-{i}.md", i % 13, words[i % words.len()]);
+                Entry::new(path.into_bytes(), Kind::File, 1, 1_700_000_000)
+            })
+            .collect();
+        let snapshot = snapshot_of(Table::from_entries(entries));
+        let check = |snapshot: &Snapshot, query: &str| {
+            let request = SearchRequest {
+                query: query.into(),
+                sort: Sort::Relevance,
+                limit: 10_000,
+                ..Default::default()
+            };
+            let paths = |r: SearchResponse| -> Vec<Box<[u8]>> {
+                r.entries.into_iter().map(|e| e.path).collect()
+            };
+            // A copy of the table starts with an empty memo: a full scan.
+            let full = search(
+                &snapshot_of(Table::clone(&snapshot.entries)),
+                &request,
+                None,
+            )
+            .unwrap();
+            let cached = search(snapshot, &request, None).unwrap();
+            assert_eq!(cached.total, full.total, "{query}");
+            assert_eq!(paths(cached), paths(full), "{query}");
+        };
+        // Typing, backspacing, case, accents, negation and OR, and needles with
+        // punctuation and digits (frizbee takes them literally, as letters).
+        for query in [
+            "fuzzy:.m",
+            "fuzzy:.md",
+            "fuzzy:-1",
+            "fuzzy:-12",
+            "fuzzy:-12.",
+            "fuzzy:!l",
+            "fuzzy:!ln",
+            "fuzzy:^l",
+            "fuzzy:^ln",
+            "fuzzy:'n",
+            "fuzzy:'no",
+            "fuzzy:l",
+            "fuzzy:ln",
+            "fuzzy:lno",
+            "fuzzy:lnot",
+            "fuzzy:lnotes",
+            "fuzzy:lnot",
+            "fuzzy:ln",
+            "case:fuzzy:LN",
+            "case:fuzzy:LNo",
+            "fuzzy:et",
+            "fuzzy:été",
+            "fuzzy:étén",
+            "!fuzzy:lno",
+            "fuzzy:nt | fuzzy:ntz",
+            "fuzzy:ntz",
+        ] {
+            check(&snapshot, query);
+        }
+        let memo = |s: &Snapshot| s.entries.fuzzy_memo().lock().recent.len();
+        assert_eq!(memo(&snapshot), FuzzyCache::KEEP);
+        assert_eq!(memo(&snapshot_of(Table::clone(&snapshot.entries))), 0);
     }
 
     #[test]

@@ -2530,6 +2530,7 @@ impl App {
             Sort::Type => "Type",
             Sort::Created => "Created",
             Sort::Items => "Items",
+            Sort::Relevance => "Relevance",
         };
         for c in self.tree.columns() {
             c.set_sort_indicator(c.title().as_deref() == Some(title));
