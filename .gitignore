@@ -29,6 +29,7 @@ __pycache__/
 /scratch/ref/
 /scratch/*/target/
 /scratch/file-minnow-0.9.0/
+/scratch/migrate-test/
 *.tar.gz
 
 # Not part of this project
