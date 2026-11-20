@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# fm-fzf: an fzf terminal UI over File Minnow's index.
+#
+# How it works:
+#   fzf --disabled  fzf does NOT filter; it only draws the list and the preview.
+#   change:reload   on every keystroke fzf re-runs `file-minnow search {q}`, so
+#                   File Minnow's index (Everything syntax) does all the matching.
+#   --live          ask the running File Minnow (GUI or daemon) over its socket
+#                   (~30 ms); if none is running, fall back to the saved index
+#                   file (~0.5 s per keystroke).
+#   --null/--read0  paths are NUL-separated, so names containing newlines survive.
+#
+# Usage:  fm-fzf [initial query]        e.g.  fm-fzf 'ext:pdf invoice'
+# Prints the selected path on stdout,   e.g.  nvim "$(fm-fzf)"
+
+set -euo pipefail
+
+limit=500
+
+# The command fzf runs for each query. fzf replaces {q} with the current query,
+# already shell-quoted. `--` stops a query such as -foo being read as an option.
+# `|| true` keeps fzf from reporting an error when nothing matches.
+search="file-minnow search --live --null --limit $limit -- {q} 2>/dev/null \
+  || file-minnow search --null --limit $limit -- {q} 2>/dev/null \
+  || true"
+
+# Preview: folder contents for folders, the first 200 lines of a file otherwise.
+preview='if [ -d {} ]; then eza -la --color=always {}; else bat --color=always --style=plain --line-range=:200 {} 2>/dev/null || file {}; fi'
+
+exec fzf \
+  --disabled \
+  --read0 \
+  --query "$*" \
+  --prompt 'minnow> ' \
+  --header 'Everything syntax: ext:pdf  size:>10mb  dm:today  !word  a|b  <a b>' \
+  --bind "start:reload:$search" \
+  --bind "change:reload:sleep 0.05; $search" \
+  --preview "$preview" \
+  --preview-window 'right,50%'
