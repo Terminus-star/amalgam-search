@@ -202,6 +202,11 @@ pub struct IndexConfig {
     pub removable_drives: bool,
     pub event_debounce_ms: u64,
     pub fallback_rescan_seconds: u64,
+    /// Serve the saved index but leave the disk alone until the system has
+    /// been up this long, then check folders for changes; 0 checks at once.
+    /// `ams rescan` ends the wait. With monitoring and schedules off, this
+    /// keeps the index dormant: updated once per boot or when asked.
+    pub startup_scan_delay_seconds: u64,
 }
 impl Default for IndexConfig {
     fn default() -> Self {
@@ -221,6 +226,7 @@ impl Default for IndexConfig {
             removable_drives: false,
             event_debounce_ms: 200,
             fallback_rescan_seconds: 1800,
+            startup_scan_delay_seconds: 0,
         }
     }
 }
@@ -301,6 +307,9 @@ impl IndexConfig {
         }
         if !(5..=86400).contains(&self.fallback_rescan_seconds) {
             bail!("Fallback rescan interval must be between 5 seconds and 1 day");
+        }
+        if self.startup_scan_delay_seconds > 86400 {
+            bail!("Start-up scan delay must be at most 1 day");
         }
         for (i, root) in self.roots.iter().enumerate() {
             validate_path(&root.path)?;

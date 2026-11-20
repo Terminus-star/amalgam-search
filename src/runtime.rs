@@ -416,6 +416,19 @@ fn added_paths(config: &IndexConfig, next: &IndexConfig) -> Vec<PathBuf> {
 fn config_monitors(config: &IndexConfig) -> bool {
     config.roots.iter().any(|r| r.enabled && r.monitor)
 }
+/// How long the start-up check waits: until the system has been up `delay`
+/// seconds, if there is a saved index to serve meanwhile. An unknown uptime
+/// counts as a fresh boot, so the wait errs towards leaving the disk alone.
+fn startup_hold(delay: u64, uptime: Option<Duration>, have_index: bool) -> Option<Duration> {
+    let wait = Duration::from_secs(delay).saturating_sub(uptime.unwrap_or_default());
+    (have_index && !wait.is_zero()).then_some(wait)
+}
+/// Time since the system booted (`/proc/uptime`), not since login.
+fn system_uptime() -> Option<Duration> {
+    let text = std::fs::read_to_string("/proc/uptime").ok()?;
+    let seconds: f64 = text.split_whitespace().next()?.parse().ok()?;
+    Duration::try_from_secs_f64(seconds).ok()
+}
 fn reset_deadlines(config: &IndexConfig, deadlines: &mut BTreeMap<PathBuf, u64>) {
     deadlines.clear();
     for root in config.roots.iter().filter(|r| r.enabled) {
@@ -539,6 +552,28 @@ impl Worker {
         // next update waits ten times as long, keeping background CPU low.
         let mut update_cost = Duration::ZERO;
         let mut fallback = index::now() + config.fallback_rescan_seconds;
+        // Dormant start-up: serve the saved index and leave the disk alone
+        // until the system has been up long enough (Rescan or Resume end the
+        // wait). Without a saved index there is nothing to serve, so scan now.
+        let mut held_until = startup_hold(
+            config.startup_scan_delay_seconds,
+            system_uptime(),
+            !current.entries.is_empty(),
+        )
+        .map(|wait| Instant::now() + wait);
+        if let Some(until) = held_until {
+            let minutes = until
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .div_ceil(60);
+            let mut s = state.write().unwrap();
+            // Loaded and answering searches: idle, not loading.
+            s.status.phase = "idle".into();
+            s.status.message =
+                format!("Saved index; checking for changes in {minutes} min (or run: ams rescan)");
+            drop(s);
+            signals.notify(state);
+        }
         'run: while !self.stop.load(Ordering::Relaxed) {
             for command in self.rx.try_iter() {
                 match command {
@@ -578,15 +613,19 @@ impl Worker {
                         state.write().unwrap().status.offline = index::offline_roots(&config);
                         signals.notify(state);
                     }
-                    Command::Rescan(root) => match root {
-                        Some(path) => {
-                            if config.paths().contains(&path) {
-                                changed.insert(path);
-                                dirty = Some(Instant::now() - Duration::from_secs(60));
+                    Command::Rescan(root) => {
+                        // Asked for by name: no reason to keep waiting.
+                        held_until = None;
+                        match root {
+                            Some(path) => {
+                                if config.paths().contains(&path) {
+                                    changed.insert(path);
+                                    dirty = Some(Instant::now() - Duration::from_secs(60));
+                                }
                             }
+                            None => full = true,
                         }
-                        None => full = true,
-                    },
+                    }
                     Command::Pause(value) => {
                         let mut s = state.write().unwrap();
                         s.status.paused = value;
@@ -601,6 +640,7 @@ impl Worker {
                         drop(s);
                         if !value {
                             full = true;
+                            held_until = None;
                         }
                         signals.notify(state);
                     }
@@ -636,7 +676,11 @@ impl Worker {
             }
             let wait = Duration::from_millis(config.event_debounce_ms).max(update_cost * 10);
             let ready = dirty.is_some_and(|t| t.elapsed() >= wait);
-            if full || quick || ready {
+            let held = held_until.is_some_and(|until| Instant::now() < until);
+            if !held {
+                held_until = None;
+            }
+            if !held && (full || quick || ready) {
                 quick &= !full;
                 {
                     let mut s = state.write().unwrap();
@@ -848,6 +892,19 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn start_up_check_waits_until_the_delay_after_boot() {
+        let s = Duration::from_secs;
+        // 3 minutes after boot with a 10-minute delay: wait 7 more.
+        assert_eq!(startup_hold(600, Some(s(180)), true), Some(s(420)));
+        // Already past the delay, no delay set, or nothing saved to serve.
+        assert_eq!(startup_hold(600, Some(s(900)), true), None);
+        assert_eq!(startup_hold(0, Some(s(5)), true), None);
+        assert_eq!(startup_hold(600, Some(s(5)), false), None);
+        // Unknown uptime: treated as a fresh boot.
+        assert_eq!(startup_hold(600, None, true), Some(s(600)));
+        assert!(system_uptime().is_some_and(|u| u > Duration::ZERO));
+    }
     #[test]
     fn missed_rescans_wait_after_start_up() {
         let mut config = IndexConfig::from_roots(&[PathBuf::from("/a"), PathBuf::from("/b")]);
