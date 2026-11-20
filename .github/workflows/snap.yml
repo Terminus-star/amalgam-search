@@ -33,23 +33,23 @@ jobs:
           SNAP_FILE: ${{ steps.build.outputs.snap }}
         run: |
           sudo snap install --dangerous "$SNAP_FILE"
-          snap connections file-minnow
-          mkdir -p "$HOME/minnow-test/Știință"
-          touch "$HOME/minnow-test/Știință/report-2026.pdf" "$HOME/minnow-test/notes.txt"
-          file-minnow paths
-          file-minnow index --root "$HOME/minnow-test"
-          file-minnow search stiinta | tee result.txt
+          snap connections amalgam-search
+          mkdir -p "$HOME/ams-test/Știință"
+          touch "$HOME/ams-test/Știință/report-2026.pdf" "$HOME/ams-test/notes.txt"
+          amalgam-search paths
+          amalgam-search index --root "$HOME/ams-test"
+          amalgam-search search stiinta | tee result.txt
           grep -q "Știință" result.txt
-          file-minnow search "ext:pdf" | tee result.txt
+          amalgam-search search "ext:pdf" | tee result.txt
           grep -q "report-2026.pdf" result.txt
-          file-minnow status
+          amalgam-search status
           # What the confinement lets it read (informational).
-          snap run --shell file-minnow -c 'wc -l /proc/self/mountinfo; ls -d /media /mnt "$SNAP_REAL_HOME/.config"' || true
+          snap run --shell amalgam-search -c 'wc -l /proc/self/mountinfo; ls -d /media /mnt "$SNAP_REAL_HOME/.config"' || true
 
       - name: Start the window on a virtual display
         run: |
           sudo apt-get install -y --no-install-recommends xvfb
-          xvfb-run -a sh -c 'timeout 15 file-minnow gui --hidden; code=$?; [ "$code" = 124 ]'
+          xvfb-run -a sh -c 'timeout 15 amalgam-search gui --hidden; code=$?; [ "$code" = 124 ]'
 
       - uses: actions/upload-artifact@v4
         with:

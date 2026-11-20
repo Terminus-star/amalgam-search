@@ -5,7 +5,7 @@ import dbus
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
-if os.environ.get('MINNOW_PRIVATE_TEST_SESSION') != '1':
+if os.environ.get('AMS_PRIVATE_TEST_SESSION') != '1':
     raise SystemExit('This fixture requires a private test session')
 DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()

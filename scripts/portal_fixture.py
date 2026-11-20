@@ -6,7 +6,7 @@ import dbus
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
-if os.environ.get('MINNOW_PRIVATE_TEST_SESSION') != '1':
+if os.environ.get('AMS_PRIVATE_TEST_SESSION') != '1':
     raise SystemExit('A private test bus is required')
 DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()
@@ -42,7 +42,7 @@ class Portal(dbus.service.Object):
     @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='s', out_signature='a{sv}')
     def GetAll(self, interface):
         return {'version': dbus.UInt32(self.VERSIONS.get(interface, 2))}
-    # OpenURI and Trash, as a confined (snap) File Minnow uses them: the
+    # OpenURI and Trash, as a confined (snap) Amalgam Search uses them: the
     # file arrives as a descriptor; record the path it resolves to.
     def file_call(self, method, fd, options=None):
         number = fd.take()
@@ -65,7 +65,7 @@ class Portal(dbus.service.Object):
         os.makedirs(trash, exist_ok=True)
         os.rename(path, os.path.join(trash, os.path.basename(path)))
         return dbus.UInt32(1)
-    @dbus.service.method('org.fileminnow.TestPortal', in_signature='', out_signature='a(ssb)')
+    @dbus.service.method('io.github.terminus_star.Amalgam.TestPortal', in_signature='', out_signature='a(ssb)')
     def FileCalls(self):
         return dbus.Array(self.file_calls, signature='(ssb)')
     @dbus.service.method('org.freedesktop.portal.GlobalShortcuts', in_signature='a{sv}', out_signature='o', sender_keyword='sender')
@@ -81,10 +81,10 @@ class Portal(dbus.service.Object):
     @dbus.service.signal('org.freedesktop.portal.GlobalShortcuts', signature='osta{sv}')
     def Activated(self, session, shortcut, timestamp, options):
         pass
-    @dbus.service.method('org.fileminnow.TestPortal', in_signature='', out_signature='')
+    @dbus.service.method('io.github.terminus_star.Amalgam.TestPortal', in_signature='', out_signature='')
     def Trigger(self):
         self.Activated(self.session, 'toggle', dbus.UInt64(int(time.monotonic() * 1000)), {})
-    @dbus.service.method('org.fileminnow.TestPortal', in_signature='', out_signature='a(sa{sv})')
+    @dbus.service.method('io.github.terminus_star.Amalgam.TestPortal', in_signature='', out_signature='a(sa{sv})')
     def Bindings(self):
         return dbus.Array(self.shortcuts, signature='(sa{sv})')
 class FileManager(dbus.service.Object):
@@ -101,7 +101,7 @@ class FileManager(dbus.service.Object):
     @dbus.service.method('org.freedesktop.FileManager1', in_signature='ass', out_signature='')
     def ShowItemProperties(self, uris, startup_id):
         self.calls.append(('ShowItemProperties', [str(u) for u in uris]))
-    @dbus.service.method('org.fileminnow.TestPortal', in_signature='', out_signature='a(sas)')
+    @dbus.service.method('io.github.terminus_star.Amalgam.TestPortal', in_signature='', out_signature='a(sas)')
     def Calls(self):
         return dbus.Array(self.calls, signature='(sas)')
 file_manager_name = dbus.service.BusName('org.freedesktop.FileManager1', bus)

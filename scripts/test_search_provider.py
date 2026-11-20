@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""GNOME Shell and KRunner search through File Minnow's D-Bus provider, on a
+"""GNOME Shell and KRunner search through Amalgam Search's D-Bus provider, on a
 private D-Bus session started by D-Bus activation like the desktops do.
 
-Run: python3 scripts/test_search_provider.py [--binary target/debug/file-minnow]
+Run: python3 scripts/test_search_provider.py [--binary target/debug/ams]
 """
 import argparse
 import os
@@ -14,11 +14,11 @@ import tempfile
 import time
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--binary', default='target/debug/file-minnow')
+parser.add_argument('--binary', default='target/debug/ams')
 args = parser.parse_args()
 binary = str(Path(args.binary).resolve())
-if os.environ.get('MINNOW_PRIVATE_TEST_SESSION') != '1':
-    with tempfile.TemporaryDirectory(prefix='minnow-search-provider-') as isolated:
+if os.environ.get('AMS_PRIVATE_TEST_SESSION') != '1':
+    with tempfile.TemporaryDirectory(prefix='ams-search-provider-') as isolated:
         env = os.environ.copy()
         for name, folder in [('XDG_RUNTIME_DIR', 'runtime'), ('XDG_CONFIG_HOME', 'config'), ('XDG_DATA_HOME', 'data'), ('XDG_CACHE_HOME', 'cache')]:
             path = Path(isolated) / folder
@@ -31,9 +31,9 @@ if os.environ.get('MINNOW_PRIVATE_TEST_SESSION') != '1':
         # pointing at this build and a private index.
         services = Path(env['XDG_DATA_HOME']) / 'dbus-1' / 'services'
         services.mkdir(parents=True)
-        (services / 'org.fileminnow.FileMinnow.SearchProvider.service').write_text(
-            f'[D-BUS Service]\nName=org.fileminnow.FileMinnow.SearchProvider\nExec={binary} --data-dir {index} search-provider\n')
-        env.update(MINNOW_PRIVATE_TEST_SESSION='1', MINNOW_FILES=str(files), MINNOW_INDEX=str(index), GIO_USE_VFS='local', HOME=isolated)
+        (services / 'io.github.terminus_star.Amalgam.SearchProvider.service').write_text(
+            f'[D-BUS Service]\nName=io.github.terminus_star.Amalgam.SearchProvider\nExec={binary} --data-dir {index} search-provider\n')
+        env.update(AMS_PRIVATE_TEST_SESSION='1', AMS_FILES=str(files), AMS_INDEX=str(index), GIO_USE_VFS='local', HOME=isolated)
         env.pop('DBUS_SESSION_BUS_ADDRESS', None)
         result = subprocess.run(['dbus-run-session', '--', sys.executable, __file__, '--binary', binary], env=env)
         raise SystemExit(result.returncode)
@@ -42,7 +42,7 @@ import gi
 gi.require_version('Gio', '2.0')
 from gi.repository import Gio, GLib
 
-files, index = Path(os.environ['MINNOW_FILES']), Path(os.environ['MINNOW_INDEX'])
+files, index = Path(os.environ['AMS_FILES']), Path(os.environ['AMS_INDEX'])
 (files / 'reports').mkdir()
 for name in ['reports/invoice-2026.pdf', 'reports/old-invoice.pdf', 'notes.txt', 'Invoices to send.md']:
     (files / name).write_text('fixture')
@@ -51,21 +51,21 @@ subprocess.run([binary, '--data-dir', str(index), 'index', '--root', str(files)]
 marker = files.parent / 'opened'
 applications = Path(os.environ['XDG_DATA_HOME']) / 'applications'
 applications.mkdir(parents=True)
-(applications / 'minnow-viewer.desktop').write_text(f"[Desktop Entry]\nType=Application\nName=Viewer\nExec=sh -c 'echo \"$1\" > {marker}' viewer %f\nMimeType=application/pdf;\n")
-(Path(os.environ['XDG_CONFIG_HOME']) / 'mimeapps.list').write_text('[Default Applications]\napplication/pdf=minnow-viewer.desktop\n')
+(applications / 'ams-viewer.desktop').write_text(f"[Desktop Entry]\nType=Application\nName=Viewer\nExec=sh -c 'echo \"$1\" > {marker}' viewer %f\nMimeType=application/pdf;\n")
+(Path(os.environ['XDG_CONFIG_HOME']) / 'mimeapps.list').write_text('[Default Applications]\napplication/pdf=ams-viewer.desktop\n')
 fixture = subprocess.Popen([sys.executable, str(Path(__file__).with_name('portal_fixture.py'))], stdout=subprocess.PIPE, text=True)
 if not select.select([fixture.stdout], [], [], 5)[0] or fixture.stdout.readline().strip() != 'ready':
     raise SystemExit('file manager fixture did not start')
 
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-NAME = 'org.fileminnow.FileMinnow.SearchProvider'
+NAME = 'io.github.terminus_star.Amalgam.SearchProvider'
 def call(path, interface, method, parameters, reply):
     result = bus.call_sync(NAME, path, interface, method, parameters, GLib.VariantType(reply) if reply else None, Gio.DBusCallFlags.NONE, 10000)
     return result.unpack() if result else None
 def gnome(method, parameters, reply):
-    return call('/org/fileminnow/FileMinnow/SearchProvider', 'org.gnome.Shell.SearchProvider2', method, parameters, reply)
+    return call('/io/github/terminus_star/Amalgam/SearchProvider', 'org.gnome.Shell.SearchProvider2', method, parameters, reply)
 def krunner(method, parameters, reply):
-    return call('/org/fileminnow/FileMinnow/KRunner', 'org.kde.krunner1', method, parameters, reply)
+    return call('/io/github/terminus_star/Amalgam/KRunner', 'org.kde.krunner1', method, parameters, reply)
 checks = {}
 try:
     # GNOME Shell: names starting with the word come first.
@@ -96,11 +96,11 @@ try:
     assert actions[0][0] == 'show-in-folder', actions
     krunner('SetActivationToken', GLib.Variant('(s)', ('token-1',)), None)
     krunner('Run', GLib.Variant('(ss)', (match_id, 'show-in-folder')), None)
-    file_manager = bus.call_sync('org.freedesktop.FileManager1', '/org/freedesktop/FileManager1', 'org.fileminnow.TestPortal', 'Calls', None, GLib.VariantType('(a(sas))'), Gio.DBusCallFlags.NONE, 5000).unpack()[0]
+    file_manager = bus.call_sync('org.freedesktop.FileManager1', '/org/freedesktop/FileManager1', 'io.github.terminus_star.Amalgam.TestPortal', 'Calls', None, GLib.VariantType('(a(sas))'), Gio.DBusCallFlags.NONE, 5000).unpack()[0]
     assert file_manager == [('ShowItems', [match_id])], file_manager
     krunner('Teardown', None, None)
     checks['krunner_match_and_actions'] = True
-    # With File Minnow running, results are live.
+    # With Amalgam Search running, results are live.
     daemon = subprocess.Popen([binary, '--data-dir', str(index), 'daemon', '--root', str(files)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 10

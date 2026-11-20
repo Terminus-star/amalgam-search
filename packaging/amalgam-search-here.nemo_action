@@ -1,8 +1,8 @@
 [Nemo Action]
-Name=Search Here with File Minnow
+Name=Search Here with Amalgam Search
 Comment=Find files inside this folder instantly
-Exec=file-minnow show --in %F
-Icon-Name=file-minnow
+Exec=ams show --in %F
+Icon-Name=amalgam-search
 Selection=s
 Extensions=dir;
 Quote=double

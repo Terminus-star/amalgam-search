@@ -10,13 +10,13 @@ import tempfile
 import time
 
 p = argparse.ArgumentParser()
-p.add_argument('--binary', default='target/release/file-minnow')
+p.add_argument('--binary', default='target/release/ams')
 p.add_argument('--files', type=int, default=10000)
 p.add_argument('--output', default='artifacts/io-benchmark.json')
 args = p.parse_args()
 binary = str(Path(args.binary).resolve())
 
-with tempfile.TemporaryDirectory(prefix='file-minnow-bench-') as temp:
+with tempfile.TemporaryDirectory(prefix='ams-bench-') as temp:
     base = Path(temp)
     files, cache = base / 'files', base / 'cache'
     files.mkdir()

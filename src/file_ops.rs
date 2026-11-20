@@ -165,7 +165,7 @@ fn set_autostart_at(path: &Path, enabled: bool, data_dir: Option<&Path>) -> Resu
         exec.push_str(&exec_arg(&dir.to_string_lossy()));
     }
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Amalgam Search\nComment=Start file search in the background\nExec={exec} gui --hidden\nIcon=file-minnow\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Amalgam Search\nComment=Start file search in the background\nExec={exec} gui --hidden\nIcon=amalgam-search\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

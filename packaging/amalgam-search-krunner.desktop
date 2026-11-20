@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Amalgam Search
+Comment=Files and folders from Amalgam Search's index
+Type=Service
+Icon=amalgam-search
+X-KDE-PluginInfo-Author=Amalgam Search contributors
+X-KDE-PluginInfo-Name=amalgam-search
+X-KDE-PluginInfo-Version=1.0
+X-KDE-PluginInfo-License=MIT
+X-KDE-PluginInfo-EnabledByDefault=true
+X-Plasma-API=DBus
+X-Plasma-DBusRunner-Service=io.github.terminus_star.Amalgam.SearchProvider
+X-Plasma-DBusRunner-Path=/io/github/terminus_star/Amalgam/KRunner
+X-Plasma-Runner-Min-Letter-Count=3
+X-Plasma-Request-Actions-Once=true

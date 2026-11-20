@@ -10,7 +10,7 @@ fn main() {
             .nth(1)
             .expect("usage: bench_startup FOLDER"),
     );
-    let data = std::env::temp_dir().join(format!("minnow-bench-startup-{}", std::process::id()));
+    let data = std::env::temp_dir().join(format!("ams-bench-startup-{}", std::process::id()));
     std::fs::create_dir_all(&data).unwrap();
     let config = IndexConfig::from_roots(&[root]);
     for round in 0..3 {

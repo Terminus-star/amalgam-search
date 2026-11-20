@@ -1,8 +1,8 @@
 [Unit]
-Description=File Minnow per-user filename index
+Description=Amalgam Search per-user filename index
 
 [Service]
-ExecStart=/usr/bin/file-minnow daemon
+ExecStart=/usr/bin/ams daemon
 Restart=on-failure
 RestartSec=5
 UMask=0077

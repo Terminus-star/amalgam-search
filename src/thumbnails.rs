@@ -257,7 +257,7 @@ fn store(pixbuf: &Pixbuf, file: &Path, uri: &str, mtime: i64) {
     {
         return;
     }
-    let temporary = file.with_extension(format!("png.minnow-{}", std::process::id()));
+    let temporary = file.with_extension(format!("png.ams-{}", std::process::id()));
     let saved = pixbuf.savev(
         &temporary,
         "png",

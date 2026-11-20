@@ -186,7 +186,7 @@ impl Manager {
             Self::Nemo => (
                 format!(
                     "[Nemo Action]\nName={NAME}\nComment=Find files inside this folder instantly\n\
-                     Exec={program} show --in %F\nIcon-Name=file-minnow\nSelection=s\n\
+                     Exec={program} show --in %F\nIcon-Name=amalgam-search\nSelection=s\n\
                      Extensions=dir;\nQuote=double\n"
                 ),
                 false,
@@ -196,7 +196,7 @@ impl Manager {
                 format!(
                     "[Desktop Entry]\nType=Service\nMimeType=inode/directory;\nActions=search;\n\
                      X-KDE-Priority=TopLevel\nX-KDE-StartupNotify=false\n\n\
-                     [Desktop Action search]\nName={NAME}\nIcon=file-minnow\n\
+                     [Desktop Action search]\nName={NAME}\nIcon=amalgam-search\n\
                      Exec={program} show --in %f\n"
                 ),
                 true,
@@ -271,7 +271,7 @@ fn thunar_with_action(at: &Locations, file: &Path, program: &str) -> Result<Stri
         });
     let text = without_thunar_action(&text).unwrap_or(text);
     let action = format!(
-        "<action>\n\t<icon>file-minnow</icon>\n\t<name>{NAME}</name>\n\t<submenu></submenu>\n\
+        "<action>\n\t<icon>amalgam-search</icon>\n\t<name>{NAME}</name>\n\t<submenu></submenu>\n\
          \t<unique-id>{THUNAR_ID}</unique-id>\n\t<command>{} show --in %f</command>\n\
          \t<description>Find files inside this folder instantly</description>\n\
          \t<range></range>\n\t<patterns>*</patterns>\n\t<directories/>\n</action>\n",

@@ -6,6 +6,6 @@ X-KDE-Priority=TopLevel
 X-KDE-StartupNotify=false
 
 [Desktop Action search]
-Name=Search Here with File Minnow
-Icon=file-minnow
-Exec=file-minnow show --in %f
+Name=Search Here with Amalgam Search
+Icon=amalgam-search
+Exec=ams show --in %f

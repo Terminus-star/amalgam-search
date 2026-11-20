@@ -16,28 +16,28 @@ import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--xvfb', default='Xvfb')
-parser.add_argument('--binary', default='target/debug/file-minnow')
+parser.add_argument('--binary', default='target/debug/ams')
 parser.add_argument('--output', default='artifacts/ui')
 parser.add_argument('--tray', action='store_true')
 parser.add_argument('--daemon-first', action='store_true')
 parser.add_argument('--portal', action='store_true', help='Test the Wayland shortcut protocol with a private fixture; rendering still uses Xvfb')
 parser.add_argument('--confined', action='store_true', help='Run as a snap would: files open, show and trash through the (fixture) desktop portal')
 args = parser.parse_args()
-if os.environ.get('MINNOW_PRIVATE_TEST_SESSION') != '1':
+if os.environ.get('AMS_PRIVATE_TEST_SESSION') != '1':
     # The GTK file chooser can start GVfs in the private session; keep its
     # FUSE mount out of the temporary directory so cleanup works.
-    with tempfile.TemporaryDirectory(prefix='minnow-private-session-', ignore_cleanup_errors=True) as isolated:
+    with tempfile.TemporaryDirectory(prefix='ams-private-session-', ignore_cleanup_errors=True) as isolated:
         private_env=os.environ.copy()
         for name,folder in [('XDG_RUNTIME_DIR','runtime'),('XDG_CONFIG_HOME','config'),('XDG_DATA_HOME','data'),('XDG_CACHE_HOME','cache')]:
             path=Path(isolated)/folder;path.mkdir(mode=0o700);private_env[name]=str(path)
-        private_env.update(MINNOW_PRIVATE_TEST_SESSION='1',GIO_USE_VFS='local',GTK_USE_PORTAL='0',GVFS_DISABLE_FUSE='1')
+        private_env.update(AMS_PRIVATE_TEST_SESSION='1',GIO_USE_VFS='local',GTK_USE_PORTAL='0',GVFS_DISABLE_FUSE='1')
         result=subprocess.run(['dbus-run-session','--',sys.executable,__file__,*sys.argv[1:]],env=private_env)
         raise SystemExit(result.returncode)
 if not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
     raise SystemExit('Run this under dbus-run-session for an isolated bus.')
 
 def socket_paths(binary, data_dir):
-    """Ask File Minnow where its sockets are; long data paths use the runtime dir."""
+    """Ask Amalgam Search where its sockets are; long data paths use the runtime dir."""
     try:
         paths = json.loads(subprocess.check_output([str(binary), '--data-dir', str(data_dir), 'paths'], text=True, timeout=10))
         return Path(paths['search_socket']), Path(paths['ui_socket'])
@@ -64,33 +64,33 @@ try:
     env = os.environ.copy()
     env.update(DISPLAY=f':{number}', XDG_SESSION_TYPE='x11', LIBGL_ALWAYS_SOFTWARE='1')
     if args.confined:
-        # File Minnow only reads these; nothing runs from this path.
-        env.update(SNAP='/snap/file-minnow/x1', SNAP_NAME='file-minnow', SNAP_REAL_HOME=os.environ.get('HOME', '/'))
+        # Amalgam Search only reads these; nothing runs from this path.
+        env.update(SNAP='/snap/amalgam-search/x1', SNAP_NAME='amalgam-search', SNAP_REAL_HOME=os.environ.get('HOME', '/'))
     env.pop('WAYLAND_DISPLAY', None)
     subprocess.run(['dbus-update-activation-environment', 'DISPLAY=' + env['DISPLAY'], 'XDG_SESSION_TYPE=x11'], env=env, check=True)
-    with tempfile.TemporaryDirectory(prefix='file-minnow-ui-') as temp:
+    with tempfile.TemporaryDirectory(prefix='ams-ui-') as temp:
         base = Path(temp)
         files, cache = base / 'files', base / 'cache'
         search_socket, ui_socket = socket_paths(binary, cache)
         files.mkdir()
         for name in ['invoice.pdf', 'draft.pdf', 'notes.txt', 'main.rs', 'scratch.tmp', 'exclude-me.log']:
             (files / name).write_text('fixture')
-        # A Nemo action in the private data dir; File Minnow offers it for .rs files.
+        # A Nemo action in the private data dir; Amalgam Search offers it for .rs files.
         marker = base / 'marker'
         marker.mkdir()
         actions_dir = Path(os.environ['XDG_DATA_HOME']) / 'nemo' / 'actions'
         actions_dir.mkdir(parents=True, exist_ok=True)
-        (actions_dir / 'minnow-test.nemo_action').write_text(f'[Nemo Action]\nName=_Zebra test on %N\nExec=cp %F {marker}/\nSelection=notnone\nExtensions=rs;\n')
+        (actions_dir / 'ams-test.nemo_action').write_text(f'[Nemo Action]\nName=_Zebra test on %N\nExec=cp %F {marker}/\nSelection=notnone\nExtensions=rs;\n')
         # A private desktop application, default for .rs files: it records what
-        # it opens and prints noise that must not reach File Minnow's output.
+        # it opens and prints noise that must not reach Amalgam Search's output.
         import gi
         gi.require_version('Gio', '2.0')
         from gi.repository import Gio
         rust_type = Gio.content_type_guess('main.rs', None)[0]
         applications = Path(os.environ['XDG_DATA_HOME']) / 'applications'
         applications.mkdir(parents=True, exist_ok=True)
-        (applications / 'minnow-viewer.desktop').write_text(f"[Desktop Entry]\nType=Application\nName=Minnow Test Viewer\nExec=sh -c 'echo noise-from-viewer; echo \"$1\" > {marker}/opened' viewer %f\nMimeType={rust_type};\n")
-        (Path(os.environ['XDG_CONFIG_HOME']) / 'mimeapps.list').write_text(f'[Default Applications]\n{rust_type}=minnow-viewer.desktop\n')
+        (applications / 'ams-viewer.desktop').write_text(f"[Desktop Entry]\nType=Application\nName=Amalgam Test Viewer\nExec=sh -c 'echo noise-from-viewer; echo \"$1\" > {marker}/opened' viewer %f\nMimeType={rust_type};\n")
+        (Path(os.environ['XDG_CONFIG_HOME']) / 'mimeapps.list').write_text(f'[Default Applications]\n{rust_type}=ams-viewer.desktop\n')
         (actions_dir / 'desktop-only.nemo_action').write_text('[Nemo Action]\nName=_Desktop only\nExec=touch /nonexistent\nExtensions=any;\nConditions=desktop;\n')
         if args.tray:
             tray = subprocess.Popen([sys.executable, str(Path(__file__).with_name('tray_fixture.py'))], env=env, stdout=subprocess.PIPE, text=True)
@@ -165,7 +165,7 @@ try:
                     raise RuntimeError(f'Window did not converge: {current}')
                 time.sleep(.03)
 
-        window = xdo('search', '--sync', '--onlyvisible', '--name', '^File Minnow$').splitlines()[0]
+        window = xdo('search', '--sync', '--onlyvisible', '--name', '^Amalgam Search$').splitlines()[0]
         xdo('windowfocus', '--sync', window)
         xdo('key', 'ctrl+l', 'ctrl+a')
         xdo('type', '--clearmodifiers', 'ext:pdf !draft')
@@ -176,13 +176,13 @@ try:
         # A second process must activate the first window, not create another owner.
         subprocess.run([binary, '--data-dir', str(cache), 'show', 'ext:rs'], env=env, check=True, timeout=10)
         wait_window(lambda s: s['query'] == 'ext:rs' and s['matches'] == 1)
-        all_named = xdo('search', '--name', '^File Minnow$').splitlines()
-        visible_named = xdo('search', '--onlyvisible', '--name', '^File Minnow$').splitlines()
+        all_named = xdo('search', '--name', '^Amalgam Search$').splitlines()
+        visible_named = xdo('search', '--onlyvisible', '--name', '^Amalgam Search$').splitlines()
         (output / 'windows.json').write_text(json.dumps({'all_titled': all_named, 'visible_titled': visible_named}, indent=2) + '\n')
         assert len(visible_named) == 1, f'expected one visible window, found {visible_named} (all titled: {all_named})'
         xdo('key', 'ctrl+comma')
         time.sleep(.2)
-        options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^File Minnow Options$').splitlines()[0]
+        options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^Amalgam Search Options$').splitlines()[0]
         subprocess.run(['import', '-quiet', '-window', options_window, str(output / 'settings.png')], env=env, check=True)
         before_save = request({'command': 'settings'})['settings']['revision']
         xdo('key', 'ctrl+Return')
@@ -196,7 +196,7 @@ try:
         xdo('windowfocus', '--sync', window)
         xdo('key', 'ctrl+comma')
         wait_window(lambda s: s['settings_open'])
-        options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^File Minnow Options$').splitlines()[0]
+        options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^Amalgam Search Options$').splitlines()[0]
         xdo('windowfocus', '--sync', options_window)
         open_tab(options_window, KEYBOARD_TAB)
         time.sleep(.2)
@@ -225,7 +225,7 @@ try:
             xdo('windowfocus', '--sync', window)
             xdo('key', 'ctrl+comma')
             wait_window(lambda s: s['settings_open'])
-            options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^File Minnow Options$').splitlines()[0]
+            options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^Amalgam Search Options$').splitlines()[0]
             xdo('windowfocus', '--sync', options_window)
             if case != 'plain':
                 open_tab(options_window, KEYBOARD_TAB)
@@ -277,7 +277,7 @@ try:
         try:
             if not select.select([drop.stdout], [], [], 10)[0] or drop.stdout.readline().strip() != 'ready':
                 raise RuntimeError('Drop target did not start')
-            target_window = xdo('search', '--sync', '--onlyvisible', '--name', '^Minnow Drop Target$').splitlines()[0]
+            target_window = xdo('search', '--sync', '--onlyvisible', '--name', '^Amalgam Drop Target$').splitlines()[0]
             geometry = dict(line.split('=', 1) for line in xdo('getwindowgeometry', '--shell', target_window).splitlines())
             drop_x, drop_y = int(geometry['X']) + 60, int(geometry['Y']) + 60
             xdo('mousemove', '--window', window, '150', '107')
@@ -325,7 +325,7 @@ try:
             xdo('key', 'Escape')
             desktop_portal = __import__('dbus').SessionBus().get_object('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop')
             def portal_file_calls():
-                return [(str(m), str(p), bool(a)) for m, p, a in desktop_portal.FileCalls(dbus_interface='org.fileminnow.TestPortal')]
+                return [(str(m), str(p), bool(a)) for m, p, a in desktop_portal.FileCalls(dbus_interface='io.github.terminus_star.Amalgam.TestPortal')]
             right_click_first('w')  # Open _With…: the portal asks for the application
             right_click_first('f')  # Open Containing _Folder
             right_click_first('o')  # _Open
@@ -334,7 +334,7 @@ try:
             while portal_file_calls() != expected:
                 assert time.monotonic() < deadline, f'portal calls: {portal_file_calls()}'
                 time.sleep(.05)
-            right_click_first('e')  # Prop_erties: File Minnow's own summary
+            right_click_first('e')  # Prop_erties: Amalgam Search's own summary
             properties = xdo('search', '--sync', '--onlyvisible', '--name', '^File Properties$').splitlines()[0]
             xdo('windowfocus', '--sync', properties)
             xdo('key', 'Escape')
@@ -357,10 +357,10 @@ try:
                 time.sleep(.05)
             assert (marker / 'opened').read_text().strip() == str(target)
             time.sleep(.2)
-            assert 'noise-from-viewer' not in (output / 'application.log').read_text(), 'launched application wrote into File Minnow output'
+            assert 'noise-from-viewer' not in (output / 'application.log').read_text(), 'launched application wrote into Amalgam Search output'
             portal_proxy = __import__('dbus').SessionBus().get_object('org.freedesktop.FileManager1', '/org/freedesktop/FileManager1')
             def file_manager_calls():
-                return [(str(m), [str(u) for u in uris]) for m, uris in portal_proxy.Calls(dbus_interface='org.fileminnow.TestPortal')]
+                return [(str(m), [str(u) for u in uris]) for m, uris in portal_proxy.Calls(dbus_interface='io.github.terminus_star.Amalgam.TestPortal')]
             right_click_first('e')  # Prop_erties
             right_click_first('f')  # Open Containing _Folder
             deadline = time.monotonic() + 5
@@ -581,7 +581,7 @@ try:
         wait_window(lambda s: s['query'] == scope + 'invoice' and s['matches'] == 1)
         xdo('key', 'ctrl+l', 'BackSpace')
         wait_window(lambda s: s['query'] == '')
-        # Folders open inside File Minnow when asked: Enter lists the folder,
+        # Folders open inside Amalgam Search when asked: Enter lists the folder,
         # Backspace goes up, Alt+Left back.
         set_ui(open_folders_inside=True)
         xdo('windowfocus', '--sync', window)
@@ -655,19 +655,19 @@ try:
         xdo('windowfocus', '--sync', window)
         xdo('key', 'ctrl+comma')
         wait_window(lambda s: s['settings_open'])
-        options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^File Minnow Options$').splitlines()[0]
+        options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^Amalgam Search Options$').splitlines()[0]
         open_tab(options_window, FILE_TYPES_TAB)
         subprocess.run(['import', '-quiet', '-window', options_window, str(output / 'file-types.png')], env=env, check=True)
         xdo('key', 'Escape')
         wait_window(lambda s: not s['settings_open'])
         # Options > Interface > Start at login writes and removes the XDG
         # autostart entry (private XDG_CONFIG_HOME).
-        login_entry = Path(os.environ['XDG_CONFIG_HOME']) / 'autostart' / 'file-minnow.desktop'
+        login_entry = Path(os.environ['XDG_CONFIG_HOME']) / 'autostart' / 'amalgam-search.desktop'
         for expected in [True, False]:
             xdo('windowfocus', '--sync', window)
             xdo('key', 'ctrl+comma')
             wait_window(lambda s: s['settings_open'])
-            options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^File Minnow Options$').splitlines()[0]
+            options_window = xdo('search', '--sync', '--onlyvisible', '--name', '^Amalgam Search Options$').splitlines()[0]
             open_tab(options_window, INTERFACE_TAB)
             xdo('mousemove', '--window', options_window, '35', '168', 'click', '1')  # the login check box
             time.sleep(.2)
@@ -765,10 +765,10 @@ try:
             wait_window(lambda s: s['tray_available'] and expected in s['hotkey_status'])
             if args.portal:
                 portal_proxy = dbus.SessionBus().get_object('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop')
-                bindings = portal_proxy.Bindings(dbus_interface='org.fileminnow.TestPortal')
+                bindings = portal_proxy.Bindings(dbus_interface='io.github.terminus_star.Amalgam.TestPortal')
                 assert str(bindings[0][0]) == 'toggle'
                 assert str(bindings[0][1]['trigger_description']) == 'CTRL+KP_Multiply'
-                trigger = lambda: portal_proxy.Trigger(dbus_interface='org.fileminnow.TestPortal')
+                trigger = lambda: portal_proxy.Trigger(dbus_interface='io.github.terminus_star.Amalgam.TestPortal')
             else:
                 trigger = lambda: xdo('key', 'ctrl+KP_Multiply')  # the shortcut recorded above
             # Xvfb has no window manager to return focus after the modal dialog closes.
@@ -841,7 +841,7 @@ try:
         assert app.poll() is not None, 'first instance still running'
         with (output / 'application-relaunch.log').open('wb') as relaunch_log:
             app = subprocess.Popen([binary, '--data-dir', str(cache), 'gui', '--root', str(files)], env=env, stdout=relaunch_log, stderr=relaunch_log)
-        window = xdo('search', '--sync', '--onlyvisible', '--name', '^File Minnow$').splitlines()[0]
+        window = xdo('search', '--sync', '--onlyvisible', '--name', '^Amalgam Search$').splitlines()[0]
         geometry = dict(line.split('=', 1) for line in xdo('getwindowgeometry', '--shell', window).splitlines())
         assert (geometry['WIDTH'], geometry['HEIGHT']) == ('1000', '700'), f'window size not restored: {geometry}'
         window_state('quit')

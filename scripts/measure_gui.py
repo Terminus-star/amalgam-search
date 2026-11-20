@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure the real GUI on a private Xvfb display and D-Bus session.
 
-Starts File Minnow against a real folder, waits for indexing, then samples
+Starts Amalgam Search against a real folder, waits for indexing, then samples
 memory and idle CPU and times searches through the local socket. Prints
 counts and timings only, never file names.
 """
@@ -18,25 +18,25 @@ import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--xvfb', required=True)
-parser.add_argument('--binary', default='target/release/file-minnow')
+parser.add_argument('--binary', default='target/release/ams')
 parser.add_argument('--root', required=True)
 parser.add_argument('--data-dir', required=True, help='index cache to use (may already hold an index)')
 parser.add_argument('--output', required=True)
 args = parser.parse_args()
-if os.environ.get('MINNOW_PRIVATE_TEST_SESSION') != '1':
-    with tempfile.TemporaryDirectory(prefix='minnow-measure-') as isolated:
+if os.environ.get('AMS_PRIVATE_TEST_SESSION') != '1':
+    with tempfile.TemporaryDirectory(prefix='ams-measure-') as isolated:
         env = os.environ.copy()
         for name, folder in [('XDG_RUNTIME_DIR', 'runtime'), ('XDG_CONFIG_HOME', 'config'), ('XDG_DATA_HOME', 'data'), ('XDG_CACHE_HOME', 'cache')]:
             path = Path(isolated) / folder
             path.mkdir(mode=0o700)
             env[name] = str(path)
-        env.update(MINNOW_PRIVATE_TEST_SESSION='1', GIO_USE_VFS='local', GTK_USE_PORTAL='0')
+        env.update(AMS_PRIVATE_TEST_SESSION='1', GIO_USE_VFS='local', GTK_USE_PORTAL='0')
         raise SystemExit(subprocess.run(['dbus-run-session', '--', sys.executable, __file__, *sys.argv[1:]], env=env).returncode)
 
 data = Path(args.data_dir)
 
 def socket_paths(binary, data_dir):
-    """Ask File Minnow where its sockets are; long data paths use the runtime dir."""
+    """Ask Amalgam Search where its sockets are; long data paths use the runtime dir."""
     try:
         paths = json.loads(subprocess.check_output([str(binary), '--data-dir', str(data_dir), 'paths'], text=True, timeout=10))
         return Path(paths['search_socket']), Path(paths['ui_socket'])

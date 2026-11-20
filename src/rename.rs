@@ -319,7 +319,7 @@ fn temporary_name(path: &Path, number: usize) -> PathBuf {
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
     path.with_file_name(format!(
-        ".{name}.minnow-rename-{}-{number}",
+        ".{name}.ams-rename-{}-{number}",
         std::process::id()
     ))
 }

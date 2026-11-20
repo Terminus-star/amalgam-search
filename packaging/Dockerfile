@@ -21,8 +21,8 @@ COPY packaging/icons ./packaging/icons
 ENV CARGO_BUILD_JOBS=4
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin file-minnow \
-    && mkdir /out && cp target/release/file-minnow /out/file-minnow \
+    cargo build --release --locked --bin ams \
+    && mkdir /out && cp target/release/ams /out/ams \
     && rustc --version > /out/toolchain.txt \
     && ldd --version | head -1 >> /out/toolchain.txt \
     && pkg-config --modversion gtk+-3.0 | sed 's/^/gtk /' >> /out/toolchain.txt

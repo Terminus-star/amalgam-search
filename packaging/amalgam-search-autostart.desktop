@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=File Minnow
+Name=Amalgam Search
 Comment=Start file search in the background
-Exec=file-minnow gui --hidden
-Icon=file-minnow
+Exec=ams gui --hidden
+Icon=amalgam-search
 Terminal=false
 X-GNOME-Autostart-enabled=true

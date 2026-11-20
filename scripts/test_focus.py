@@ -2,7 +2,7 @@
 """Focus test under Cinnamon's window manager (Muffin), on Xvfb only.
 
 Checks that the global shortcut, the tray/second launch and Escape behave
-with real focus-stealing prevention: after the shortcut the File Minnow
+with real focus-stealing prevention: after the shortcut the Amalgam Search
 window is the active window and typing goes straight into the search box.
 Muffin runs only on the private virtual display, with a private D-Bus
 session, in-memory GSettings and no session-manager connection.
@@ -22,21 +22,21 @@ import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--xvfb', default='Xvfb')
-parser.add_argument('--binary', default='target/debug/file-minnow')
+parser.add_argument('--binary', default='target/debug/ams')
 parser.add_argument('--wm', default='muffin')
 parser.add_argument('--shortcut', default='Ctrl+KP_Multiply')
 parser.add_argument('--output', default='artifacts/ui-focus')
 args = parser.parse_args()
 # xdotool: lower-case modifiers, keysym names as X spells them (KP_Multiply, k).
 xdotool_chord = '+'.join(part.lower() if part in ('Ctrl', 'Alt', 'Shift', 'Super') or len(part) == 1 else part for part in args.shortcut.split('+'))
-if os.environ.get('MINNOW_PRIVATE_TEST_SESSION') != '1':
-    with tempfile.TemporaryDirectory(prefix='minnow-private-session-') as isolated:
+if os.environ.get('AMS_PRIVATE_TEST_SESSION') != '1':
+    with tempfile.TemporaryDirectory(prefix='ams-private-session-') as isolated:
         private_env = os.environ.copy()
         for name, folder in [('XDG_RUNTIME_DIR', 'runtime'), ('XDG_CONFIG_HOME', 'config'), ('XDG_DATA_HOME', 'data'), ('XDG_CACHE_HOME', 'cache')]:
             path = Path(isolated) / folder
             path.mkdir(mode=0o700)
             private_env[name] = str(path)
-        private_env.update(MINNOW_PRIVATE_TEST_SESSION='1', GIO_USE_VFS='local', GTK_USE_PORTAL='0', GSETTINGS_BACKEND='memory')
+        private_env.update(AMS_PRIVATE_TEST_SESSION='1', GIO_USE_VFS='local', GTK_USE_PORTAL='0', GSETTINGS_BACKEND='memory')
         private_env.pop('SESSION_MANAGER', None)
         result = subprocess.run(['dbus-run-session', '--', sys.executable, __file__, *sys.argv[1:]], env=private_env)
         raise SystemExit(result.returncode)
@@ -81,7 +81,7 @@ try:
         children.append(child)
         if not select.select([child.stdout], [], [], 5)[0] or child.stdout.readline().strip() != 'ready':
             raise RuntimeError(f'{fixture} failed to start')
-    with tempfile.TemporaryDirectory(prefix='file-minnow-focus-') as temp:
+    with tempfile.TemporaryDirectory(prefix='ams-focus-') as temp:
         base = Path(temp)
         files, cache = base / 'files', base / 'cache'
         files.mkdir()
@@ -116,7 +116,7 @@ try:
                 time.sleep(.05)
 
         wait(lambda: window_state()['visible'] and window_state()['tray_available'] and '(X11)' in window_state()['hotkey_status'], 'window, tray and X11 shortcut ready', 25)
-        wait(lambda: active_pid() == app.pid, 'File Minnow active after launch')
+        wait(lambda: active_pid() == app.pid, 'Amalgam Search active after launch')
         # Another application takes the focus through a user click.
         other = subprocess.Popen(['xmessage', '-geometry', '600x400+50+50', 'other application'], env=env)
         children.append(other)
@@ -139,7 +139,7 @@ try:
             time.sleep(.2)
             trigger()
             try:
-                wait(lambda: window_state()['visible'] and active_pid() == app.pid, f'{name}: File Minnow became the active window', 4)
+                wait(lambda: window_state()['visible'] and active_pid() == app.pid, f'{name}: Amalgam Search became the active window', 4)
                 typed_into_search(name[:3])
                 results[name] = True
             except AssertionError as error:
@@ -159,7 +159,7 @@ try:
         # manager would place a new window.
         window_state('show')
         wait(lambda: window_state()['visible'], 'shown before moving')
-        ours = xdo('search', '--sync', '--onlyvisible', '--pid', str(app.pid), '--name', '^File Minnow$').splitlines()[0]
+        ours = xdo('search', '--sync', '--onlyvisible', '--pid', str(app.pid), '--name', '^Amalgam Search$').splitlines()[0]
         xdo('windowmove', '--sync', ours, '420', '260')
         time.sleep(1.5)  # the position is recorded from configure events
         geometry = lambda: xdo('getwindowgeometry', ours).splitlines()[1].split('Position:')[1].split('(')[0].strip()
@@ -173,7 +173,7 @@ try:
         results['position_kept_after_hide'] = True if after == before else f'FAILED: {before} became {after}'
         window_state('show')
         wait(lambda: window_state()['visible'], 'shown before Escape')
-        ours = xdo('search', '--sync', '--onlyvisible', '--pid', str(app.pid), '--name', '^File Minnow$').splitlines()[0]
+        ours = xdo('search', '--sync', '--onlyvisible', '--pid', str(app.pid), '--name', '^Amalgam Search$').splitlines()[0]
         xdo('windowactivate', '--sync', ours)
         xdo('key', 'Escape')
         try:

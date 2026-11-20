@@ -190,18 +190,18 @@ impl Drop for Instance {
     }
 }
 
-/// The application icon, rendered from `packaging/file-minnow.svg` at the
+/// The application icon, rendered from `packaging/amalgam-search.svg` at the
 /// usual icon sizes. PNG decoding is built into gdk-pixbuf; SVG would need
 /// librsvg, which not every distribution installs.
 const ICONS: [&[u8]; 8] = [
-    include_bytes!("../packaging/icons/file-minnow-16.png"),
-    include_bytes!("../packaging/icons/file-minnow-22.png"),
-    include_bytes!("../packaging/icons/file-minnow-24.png"),
-    include_bytes!("../packaging/icons/file-minnow-32.png"),
-    include_bytes!("../packaging/icons/file-minnow-48.png"),
-    include_bytes!("../packaging/icons/file-minnow-64.png"),
-    include_bytes!("../packaging/icons/file-minnow-128.png"),
-    include_bytes!("../packaging/icons/file-minnow-256.png"),
+    include_bytes!("../packaging/icons/amalgam-search-16.png"),
+    include_bytes!("../packaging/icons/amalgam-search-22.png"),
+    include_bytes!("../packaging/icons/amalgam-search-24.png"),
+    include_bytes!("../packaging/icons/amalgam-search-32.png"),
+    include_bytes!("../packaging/icons/amalgam-search-48.png"),
+    include_bytes!("../packaging/icons/amalgam-search-64.png"),
+    include_bytes!("../packaging/icons/amalgam-search-128.png"),
+    include_bytes!("../packaging/icons/amalgam-search-256.png"),
 ];
 /// The icon at each size, for window icons.
 pub fn icons() -> Vec<gtk::gdk_pixbuf::Pixbuf> {
@@ -251,7 +251,7 @@ impl ksni::Tray for Tray {
     }
     fn icon_name(&self) -> String {
         // Used when installed (hicolor theme); the pixmaps cover portable runs.
-        "file-minnow".into()
+        "amalgam-search".into()
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         self.icons.clone()

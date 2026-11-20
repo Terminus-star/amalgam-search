@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <!-- File Minnow: a magnifying glass over a minnow. Plain shapes and
+  <!-- Amalgam Search: a magnifying glass over a minnow. Plain shapes and
        gradients only (no filters), so every SVG renderer draws it the same. -->
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">

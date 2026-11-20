@@ -11,7 +11,7 @@ gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, Gtk
 
 output, x, y = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-window = Gtk.Window(title='Minnow Drop Target')
+window = Gtk.Window(title='Amalgam Drop Target')
 window.set_default_size(240, 160)
 window.move(x, y)
 window.add(Gtk.Label(label='Drop files here'))
