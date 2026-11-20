@@ -84,18 +84,18 @@ Measured with the full window on a virtual X server (software rendering) against
 The window has no animations or timers. It only redraws for input, index changes or
 finished searches. The folder watcher subscribes only to real changes (create, delete,
 move, close-after-write, attribute change), never to opens or reads. Its own scans
-therefore cause no events, and a busy system does not make File Minnow busy. During bursts of
+therefore cause no events, and a busy system does not make Amalgam Search busy. During bursts of
 changes, updates are rate-limited to about a tenth of one core.
 
 ## Reproduce
 
 ```bash
 # Engine: load an existing index read-only and time queries
-cargo run --release --no-default-features --example bench_index -- ~/.cache/file-minnow
+cargo run --release --no-default-features --example bench_index -- ~/.cache/amalgam-search
 # Engine: synthetic in-memory corpus
 cargo run --release --no-default-features --example bench_search
 # Cost of re-indexing changed folders
-cargo run --release --no-default-features --example bench_update -- ~/.cache/file-minnow
+cargo run --release --no-default-features --example bench_update -- ~/.cache/amalgam-search
 # Start-up: full walk versus the check of changed folders, on a folder you name
 cargo run --release --no-default-features --example bench_startup -- /usr
 # Indexing and idle cost on generated files (no GUI)

@@ -1,17 +1,17 @@
-# File Minnow user manual
+# Amalgam Search user manual
 
-File Minnow searches indexed file and folder **names** on Linux; file contents are not
+Amalgam Search searches indexed file and folder **names** on Linux; file contents are not
 read. It runs with the permissions of your account and never needs root.
 
 ## Getting started
 
-Launch **File Minnow** from the application menu or run `file-minnow gui`. Add folders
+Launch **Amalgam Search** from the application menu or run `ams gui`. Add folders
 with **File → Add Folder…** or **Tools → Options → Folders**. Indexing runs in the
 background and the status bar shows progress, the number of indexed entries and any
 folders that could not be read. Type in the search box: results follow every keystroke.
 
-Launching File Minnow again brings the existing window forward instead of starting a
-second copy. A separately started daemon (`file-minnow daemon`) can keep the index running
+Launching Amalgam Search again brings the existing window forward instead of starting a
+second copy. A separately started daemon (`ams daemon`) can keep the index running
 while no window is open; the window attaches to it automatically.
 
 ## The window
@@ -40,7 +40,7 @@ while no window is open; the window attaches to it automatically.
   background for the items on screen, by decoding the picture or with your desktop's
   thumbnailers (the programs that make thumbnails for your file manager), and saved to
   the same cache so the file manager can use them too.
-- **Status bar.** The left shows what File Minnow is doing; the right shows how many
+- **Status bar.** The left shows what Amalgam Search is doing; the right shows how many
   results are selected and their total size, the number of indexed entries, the number of
   matches and how long the search took.
 - **Dragging.** Drag results to a file manager (to copy or move them), the desktop, a
@@ -56,7 +56,7 @@ while no window is open; the window attaches to it automatically.
 - **Unavailable drives.** Entries of an unplugged drive or unmounted share are shown greyed
   until it is back (see **Folders** below).
 - **Right-click menu.** Open, Open With (the applications your desktop offers for the type),
-  Browse in File Minnow (for a folder: list what is in it), Open Containing Folder (your
+  Browse in Amalgam Search (for a folder: list what is in it), Open Containing Folder (your
   file manager opens with the file selected), Open in Terminal, Cut, Copy, Copy Full
   Path, Copy Name, Rename, Move to Trash, Exclude from Index and Properties. Cut and Copy
   put the files themselves on the clipboard, so you can paste them in your file manager.
@@ -70,17 +70,17 @@ while no window is open; the window attaches to it automatically.
   whole old name), or a change of case. A preview lists every new name; names that
   already exist in their folder, or that two files would get, are shown in red and stop
   the rename. The extension is kept unless you tick **Change the extension too**.
-- **Undo.** **Edit → Undo** (Ctrl+Z in the results) takes back File Minnow's own renames
+- **Undo.** **Edit → Undo** (Ctrl+Z in the results) takes back Amalgam Search's own renames
   and moves to the Trash, the last one first. Items in the Trash are put back where they
   were, as the freedesktop.org Trash specification describes. (The snap package moves
   files to the Trash through the desktop portal and cannot put them back.)
-- **Browsing folders.** With **Options → Search → Open folders inside File Minnow**, Enter
+- **Browsing folders.** With **Options → Search → Open folders inside Amalgam Search**, Enter
   or a double-click on a folder lists what is in it (a `parent:` search), like a file
   manager: Backspace or Alt+Up goes to the parent folder, Alt+Left back. **Open
   Containing Folder** still opens your file manager.
 - **Recent Changes.** **Tools → Recent Changes** lists what was created, deleted, changed,
   moved or renamed in the indexed folders in the last hour, today, or the last 7 or 30
-  days, with a filter. Changes made while File Minnow was not running are listed when it
+  days, with a filter. Changes made while Amalgam Search was not running are listed when it
   finds them at the next start. Changes caused by new settings (a new folder or
   exclusion) are not listed. Open a file or its folder from there.
 - **File manager actions.** Below a separator, the menu shows the custom actions of your
@@ -198,24 +198,24 @@ Cancel discards them.
   type a search** (with an empty search box the list stays empty; choosing a type filter
   still shows results), and **Start with an empty search each time the window opens**
   (on by default). Turn it off to keep the last search, selected, so typing replaces it.
-  **Open folders inside File Minnow** (see **Browsing folders**).
+  **Open folders inside Amalgam Search** (see **Browsing folders**).
 - **Keyboard.** Click the field (or press Enter on it) and press the combination for the
   global show/hide shortcut. Escape cancels recording and Backspace clears the shortcut.
   If nothing happens, your desktop already uses that combination. On Cinnamon, check
   System Settings → Keyboard → Shortcuts.
-- **Interface.** Start at login (adds File Minnow to your desktop's startup applications,
+- **Interface.** Start at login (adds Amalgam Search to your desktop's startup applications,
   starting in the tray), tray icon, close-to-tray, start hidden and theme. Below them,
-  **Search Here with File Minnow** can be added to (or removed from) the folder menu of
+  **Search Here with Amalgam Search** can be added to (or removed from) the folder menu of
   each installed file manager, for your account only: GNOME Files (Nautilus), Nemo,
   Caja, Thunar and Dolphin. Thunar keeps your other custom actions. Thunar and Dolphin
   may need a restart to show it. (Not available in the snap package.)
 
 Removing or excluding a folder never deletes files; it only removes them from the index.
-`/proc`, `/sys`, `/dev`, `/run` and File Minnow's own data folder are always skipped.
+`/proc`, `/sys`, `/dev`, `/run` and Amalgam Search's own data folder are always skipped.
 
 ## Live updates and rescans
 
-File Minnow watches indexed folders with Linux inotify and updates only what changed.
+Amalgam Search watches indexed folders with Linux inotify and updates only what changed.
 New, renamed and deleted files appear within a fraction of a second. Opening or reading
 files never triggers work. A file that is modified in place shows its new size and date
 when it is closed. The daily safety rescan catches anything a watch could miss, such as
@@ -226,10 +226,10 @@ Adding a folder, an exclusion or an always-indexed folder updates just those pat
 rest of the index is kept as it is. Pausing indexing keeps searches working against the
 current index; resuming catches up.
 
-At start-up, File Minnow loads the saved index (searches work at once) and then checks
+At start-up, Amalgam Search loads the saved index (searches work at once) and then checks
 every indexed folder against it, reading again only the folders whose modification time
 changed since the index was saved; the folders are watched again at the same time. That
-finds files created, deleted, renamed or moved while File Minnow was not running, much
+finds files created, deleted, renamed or moved while Amalgam Search was not running, much
 faster than reading every folder. A file changed in place does not change its folder's
 time, so its size and date are updated at the next full walk: the scheduled rescan. A
 scheduled rescan that was missed because the computer was off runs ten minutes after
@@ -238,8 +238,8 @@ when the index settings changed since the index was saved.
 
 ## Searching from the file manager
 
-The package adds **Search Here with File Minnow** to the folder menu of Nemo (Cinnamon)
-and Dolphin (KDE). It runs `file-minnow show --in FOLDER`, which opens the window with the
+The package adds **Search Here with Amalgam Search** to the folder menu of Nemo (Cinnamon)
+and Dolphin (KDE). It runs `ams show --in FOLDER`, which opens the window with the
 search scoped to that folder and the cursor after it, so what you type searches inside
 it. For GNOME Files (Nautilus), Caja and Thunar, which keep these per user, add it in
 **Options → Interface**; with the portable archive, that also adds it for Nemo and
@@ -247,11 +247,11 @@ Dolphin. In Nautilus and Caja it is under **Scripts** in the right-click menu.
 
 ## Desktop search: GNOME and KDE
 
-With the `.deb` installed, File Minnow's results also appear when you search in GNOME's
+With the `.deb` installed, Amalgam Search's results also appear when you search in GNOME's
 Activities overview and in KDE's KRunner (Alt+Space). The desktop starts
-`file-minnow search-provider` when you first search and it stops after a minute without
-searches. It answers from the running File Minnow, or from the saved index when File
-Minnow is not running. Names that start with what you typed come first, then the most
+`ams search-provider` when you first search and it stops after a minute without
+searches. It answers from the running Amalgam Search, or from the saved index when Amalgam
+Search is not running. Names that start with what you typed come first, then the most
 recently modified files. Choosing a result opens it; in KRunner, **Open Containing
 Folder** is offered too. Turn it off in GNOME Settings → Search, or in KDE's System
 Settings → Search → KRunner. The snap package and the portable archive do not install
@@ -259,12 +259,12 @@ it (see [install.md](install.md)).
 
 ## File lists
 
-File Minnow reads and writes Everything file lists (`.efu`): CSV files with a full path,
+Amalgam Search reads and writes Everything file lists (`.efu`): CSV files with a full path,
 size, dates and attributes per line, as voidtools documents them.
 
 - **Writing.** **File → Export Results…** with a `.efu` name, or
-  `file-minnow search 'QUERY' --efu > list.efu` (every match). On a NAS or server, a
-  daily `file-minnow index --root /srv/share` and `file-minnow search --efu` keep a list
+  `ams search 'QUERY' --efu > list.efu` (every match). On a NAS or server, a
+  daily `ams index --root /srv/share` and `ams search --efu` keep a list
   that desktops can index.
 - **Indexing a list.** **Options → Folders → Add File List…** chooses a list and asks which
   part of the listed paths stands for which folder of this computer: for example
@@ -278,36 +278,41 @@ size, dates and attributes per line, as voidtools documents them.
 ## Command line
 
 ```bash
-file-minnow index --root /path/to/files
-file-minnow search 'ext:pdf !draft'
-file-minnow search 'size:>10mb' --sort size --descending
-file-minnow daemon --root /path/to/files
-file-minnow search invoice --live
-file-minnow status --live
-file-minnow pause | resume | rescan
-file-minnow show | toggle | quit
-file-minnow show --in /path/to/folder
-file-minnow changes --since 7d
-file-minnow search 'ext:pdf' --efu > documents.efu
-file-minnow paths
+ams index --root /path/to/files
+ams search 'ext:pdf !draft'
+ams search 'size:>10mb' --sort size --descending
+ams daemon --root /path/to/files
+ams search invoice --live
+ams status --live
+ams pause | resume | rescan
+ams show | toggle | quit
+ams show --in /path/to/folder
+ams changes --since 7d
+ams search 'ext:pdf' --efu > documents.efu
+ams paths
 ```
 
 `quit` closes the window and the indexer it owns; an independently started daemon keeps
 running (`stop` stops it). `--data-dir /path` keeps a separate index and settings.
 Search supports `--sort name|path|size|modified|type|created|items`, `--descending`,
 `--offset`, `--limit`, `--json`, `--null` and `--efu`; NUL-delimited output is safe for any
-file name. `file-minnow changes` prints the Recent Changes history (`--since 30m`, `12h`,
-`7d` or `2w`; `--json`). `file-minnow paths` prints where the index, settings and sockets
+file name. `ams changes` prints the Recent Changes history (`--since 30m`, `12h`,
+`7d` or `2w`; `--json`). `ams paths` prints where the index, settings and sockets
 are.
 
 ## Files and recovery
 
-Preferences and window state: `$XDG_CONFIG_HOME/file-minnow/` (usually
-`~/.config/file-minnow/settings.json` and `window.json`). Index:
-`$XDG_CACHE_HOME/file-minnow` (usually `~/.cache/file-minnow`), with the Recent Changes
+Preferences and window state: `$XDG_CONFIG_HOME/amalgam-search/` (usually
+`~/.config/amalgam-search/settings.json` and `window.json`). Index:
+`$XDG_CACHE_HOME/amalgam-search` (usually `~/.cache/amalgam-search`), with the Recent Changes
 history (`journal.log`, 30 days) and what file lists were last read (`lists.json`).
 Thumbnails go to the shared cache, `~/.cache/thumbnails`. A custom `--data-dir` holds all
-of File Minnow's own files.
+of Amalgam Search's own files.
+
+On the first start without `--data-dir`, if these folders don't exist yet but an earlier
+version's `file-minnow` folders do, the index, Recent Changes history, settings, search
+history and window state are copied over, so nothing has to be scanned again. They are
+copied, not moved; the old folders are left as they were.
 
 The index is a cache and can always be rebuilt. An unreadable index file is set aside as
 `.corrupt-*` and rebuilt, and your settings are kept. The index is saved after full scans

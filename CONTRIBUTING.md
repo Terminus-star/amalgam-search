@@ -1,4 +1,4 @@
-# Contributing to File Minnow
+# Contributing to Amalgam Search
 
 Thanks for helping. Bug reports with your distribution, desktop (and X11 or Wayland)
 and steps to reproduce are the most useful thing you can send.
@@ -7,7 +7,7 @@ and steps to reproduce are the most useful thing you can send.
 
 See the build-from-source section of the [README](README.md). Without system GTK
 development packages, `scripts/with-gtk-sdk.sh <command>` uses an extracted GTK SDK in
-`.dev/gtk-sdk` (or `$FILE_MINNOW_GTK_SDK`).
+`.dev/gtk-sdk` (or `$AMS_GTK_SDK`).
 
 ## Before sending a change
 
@@ -33,7 +33,7 @@ python3 scripts/test_search_provider.py                     # GNOME Shell and KR
 
 They need `xdotool`, `xclip`, ImageMagick's `import`, and Python with `dbus` and `gi`.
 
-After changing the icon (`packaging/file-minnow.svg`), run `python3 scripts/render_icons.py`.
+After changing the icon (`packaging/amalgam-search.svg`), run `python3 scripts/render_icons.py`.
 It renders the PNG sizes the app embeds and the package installs, and updates the snap's
 copy. Keep the SVG to plain shapes and gradients: some renderers, such as store pages,
 drop elements that use SVG filters.

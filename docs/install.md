@@ -1,6 +1,6 @@
-# Installing and packaging File Minnow
+# Installing and packaging Amalgam Search
 
-File Minnow uses standard Linux interfaces only: inotify, XDG directories, GTK 3,
+Amalgam Search uses standard Linux interfaces only: inotify, XDG directories, GTK 3,
 X11 or Wayland, and D-Bus desktop protocols. It has no hard dependency on a particular
 distribution, init system or package manager. A `.deb` package is provided for
 Debian-based systems; every other distribution can use the portable archive or build
@@ -25,21 +25,21 @@ cargo build --release --locked
 cargo build --release --locked --no-default-features
 ```
 
-The binary is `target/release/file-minnow`.
+The binary is `target/release/ams`.
 
 ### Install for your user only
 
 ```bash
-install -Dm755 target/release/file-minnow ~/.local/bin/file-minnow
-install -Dm644 packaging/file-minnow.desktop ~/.local/share/applications/org.fileminnow.FileMinnow.desktop
-install -Dm644 packaging/file-minnow.svg ~/.local/share/icons/hicolor/scalable/apps/file-minnow.svg
+install -Dm755 target/release/ams ~/.local/bin/ams
+install -Dm644 packaging/amalgam-search.desktop ~/.local/share/applications/io.github.terminus_star.Amalgam.desktop
+install -Dm644 packaging/amalgam-search.svg ~/.local/share/icons/hicolor/scalable/apps/amalgam-search.svg
 for size in 16 22 24 32 48 64 128 256; do
-  install -Dm644 packaging/icons/file-minnow-$size.png ~/.local/share/icons/hicolor/${size}x${size}/apps/file-minnow.png
+  install -Dm644 packaging/icons/amalgam-search-$size.png ~/.local/share/icons/hicolor/${size}x${size}/apps/amalgam-search.png
 done
 ```
 
 Make sure `~/.local/bin` is on your `PATH`. Remove those files to uninstall. Your
-settings (`~/.config/file-minnow`) and index (`~/.cache/file-minnow`) are kept until you
+settings (`~/.config/amalgam-search`) and index (`~/.cache/amalgam-search`) are kept until you
 delete them.
 
 ## Debian, Ubuntu and Linux Mint package
@@ -47,7 +47,7 @@ delete them.
 ```bash
 cargo build --release --locked
 python3 scripts/package.py --format deb
-sudo apt install ./dist/file-minnow_*_amd64.deb
+sudo apt install ./dist/amalgam-search_*_amd64.deb
 ```
 
 For a package that also runs on older releases, build inside the provided Docker image
@@ -56,19 +56,19 @@ Ubuntu 22.04+, Debian 12+ and similar:
 
 ```bash
 docker build --file packaging/Dockerfile --target export --output type=local,dest=dist/build .
-python3 scripts/package.py --binary dist/build/file-minnow
+python3 scripts/package.py --binary dist/build/ams
 ```
 
 The script reads the binary's architecture and required glibc version, and writes the
 package, a portable archive and `dist/manifest.json` with checksums. Pass
 `--maintainer 'Name <email>'` for a public release. Installing or removing the package
 never starts the application, enables autostart, or deletes user settings and indexes.
-Remove it with `sudo apt remove file-minnow`.
+Remove it with `sudo apt remove amalgam-search`.
 
 ## Portable archive (other glibc distributions)
 
-`scripts/package.py --format tar` produces `file-minnow-<version>-linux-<arch>.tar.gz`
-with the same `usr/` layout as the package. Run `usr/bin/file-minnow` directly, or copy
+`scripts/package.py --format tar` produces `amalgam-search-<version>-linux-<arch>.tar.gz`
+with the same `usr/` layout as the package. Run `usr/bin/ams` directly, or copy
 the files as in "Install for your user only". The runtime needs GTK 3 (normally
 installed with any desktop), a user D-Bus session for the tray and portals, and
 `xdg-open`.
@@ -88,30 +88,30 @@ A confined snap works differently from the package:
 
 - It can index your **home folder**, except hidden files and folders directly inside it
   (`~/.config`, `~/.cache`…). Drives under `/media`, `/run/media` and `/mnt` need
-  `snap connect file-minnow:removable-media`. Recognising network folders and drives
-  being plugged in needs `snap connect file-minnow:mount-observe`. System folders such
+  `snap connect amalgam-search:removable-media`. Recognising network folders and drives
+  being plugged in needs `snap connect amalgam-search:mount-observe`. System folders such
   as `/usr` or `/etc` belong to the snap's own runtime, so indexing them is not useful.
 - Open, Open With, Open Containing Folder and Move to Trash go through the desktop
   portal (`xdg-desktop-portal`). Open in Terminal and the file manager's custom actions
   are not offered, because a snap cannot start the computer's other programs. Properties
-  shows File Minnow's own summary.
+  shows Amalgam Search's own summary.
 - **Start at login** works as usual; snapd starts the app with your session.
 - Results in GNOME's overview and KRunner, and adding **Search Here** to file managers,
   are not available: a snap cannot install them.
 - Thumbnails are made only for pictures, and kept in the snap's own cache.
-- The index is kept in `~/snap/file-minnow/common/.cache/file-minnow` and the settings in
-  `~/snap/file-minnow/current/.config/file-minnow`, separate from a package install.
+- The index is kept in `~/snap/amalgam-search/common/.cache/amalgam-search` and the settings in
+  `~/snap/amalgam-search/current/.config/amalgam-search`, separate from a package install.
 
 ## Starting automatically
 
 Choose one of these, or neither:
 
-- **Window in the tray at login.** Tick **Options → Interface → Start File Minnow at login**.
-  This writes `~/.config/autostart/file-minnow.desktop`, which starts `file-minnow gui --hidden`;
+- **Window in the tray at login.** Tick **Options → Interface → Start Amalgam Search at login**.
+  This writes `~/.config/autostart/amalgam-search.desktop`, which starts `ams gui --hidden`;
   without a working tray the window stays visible. Untick it to remove the entry.
 - **Background index service.** The package installs a systemd *user* unit but does not
-  enable it. Enable it with `systemctl --user enable --now file-minnow.service`; the window
-  attaches to it when opened. Without systemd, start `file-minnow daemon` with your
+  enable it. Enable it with `systemctl --user enable --now amalgam-search.service`; the window
+  attaches to it when opened. Without systemd, start `ams daemon` with your
   session's autostart mechanism.
 
 Enabling both is only useful if you want the index to keep running after the window
@@ -119,7 +119,7 @@ quits.
 
 ## File manager integration
 
-The package installs a **Search Here with File Minnow** entry for folders in Nemo
+The package installs a **Search Here with Amalgam Search** entry for folders in Nemo
 (`/usr/share/nemo/actions`) and Dolphin (`/usr/share/kio/servicemenus`). GNOME Files
 (Nautilus), Caja and Thunar keep such entries per user: add it for your account in
 **Options → Interface**, which also covers Nemo and Dolphin for a portable or per-user
@@ -131,24 +131,24 @@ from the same place.
 ## Desktop search (GNOME Shell, KRunner)
 
 The package installs a GNOME Shell search provider
-(`/usr/share/gnome-shell/search-providers/org.fileminnow.FileMinnow.search-provider.ini`),
-a KRunner plugin (`/usr/share/krunner/dbusplugins/file-minnow.desktop`) and the D-Bus
-service that starts `file-minnow search-provider` when the desktop searches
-(`/usr/share/dbus-1/services/org.fileminnow.FileMinnow.SearchProvider.service`). Nothing
+(`/usr/share/gnome-shell/search-providers/io.github.terminus_star.Amalgam.search-provider.ini`),
+a KRunner plugin (`/usr/share/krunner/dbusplugins/amalgam-search.desktop`) and the D-Bus
+service that starts `ams search-provider` when the desktop searches
+(`/usr/share/dbus-1/services/io.github.terminus_star.Amalgam.SearchProvider.service`). Nothing
 runs until you search, and the provider exits a minute after the last search. Turn the
 results off in GNOME Settings → Search or in KDE's KRunner settings.
 
 GNOME Shell reads search providers only from the system data folders, so a per-user
 install cannot offer them there. KRunner and D-Bus also read per-user folders: copy
-`packaging/file-minnow-krunner.desktop` to `~/.local/share/krunner/dbusplugins/` and
-`packaging/org.fileminnow.FileMinnow.SearchProvider.service` to
-`~/.local/share/dbus-1/services/`, changing its `Exec=` line to where `file-minnow` is.
+`packaging/amalgam-search-krunner.desktop` to `~/.local/share/krunner/dbusplugins/` and
+`packaging/io.github.terminus_star.Amalgam.SearchProvider.service` to
+`~/.local/share/dbus-1/services/`, changing its `Exec=` line to where `ams` is.
 
 ## Desktop compatibility
 
-- **Global shortcut.** On X11 File Minnow registers the shortcut directly. On Wayland it uses
+- **Global shortcut.** On X11 Amalgam Search registers the shortcut directly. On Wayland it uses
   the GlobalShortcuts portal where the compositor provides one; the desktop may ask
-  you to confirm. You can also bind `file-minnow toggle` to a key in your desktop's
+  you to confirm. You can also bind `ams toggle` to a key in your desktop's
   keyboard settings.
 - **Tray icon.** Uses StatusNotifierItem, as on Cinnamon, KDE Plasma, Xfce (with its status
   notifier plugin), MATE and Budgie. GNOME needs the AppIndicator extension. Without a tray,
