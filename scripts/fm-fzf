@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# fm-fzf: an fzf terminal UI over File Minnow's index.
+# fm-fzf: an fzf terminal UI over Amalgam Search's index.
 #
 # How it works:
 #   fzf --disabled  fzf does NOT filter; it only draws the list and the preview.
-#   change:reload   on every keystroke fzf re-runs `file-minnow search {q}`, so
-#                   File Minnow's index (Everything syntax) does all the matching.
-#   --live          ask the running File Minnow (GUI or daemon) over its socket
+#   change:reload   on every keystroke fzf re-runs `ams search {q}`, so
+#                   Amalgam Search's index (Everything syntax) does all the matching.
+#   --live          ask the running Amalgam Search (GUI or daemon) over its socket
 #                   (~30 ms); if none is running, fall back to the saved index
 #                   file (~0.5 s per keystroke).
 #   --null/--read0  paths are NUL-separated, so names containing newlines survive.
@@ -20,8 +20,8 @@ limit=500
 # The command fzf runs for each query. fzf replaces {q} with the current query,
 # already shell-quoted. `--` stops a query such as -foo being read as an option.
 # `|| true` keeps fzf from reporting an error when nothing matches.
-search="file-minnow search --live --null --limit $limit -- {q} 2>/dev/null \
-  || file-minnow search --null --limit $limit -- {q} 2>/dev/null \
+search="ams search --live --null --limit $limit -- {q} 2>/dev/null \
+  || ams search --null --limit $limit -- {q} 2>/dev/null \
   || true"
 
 # Preview: folder contents for folders, the first 200 lines of a file otherwise.
@@ -31,7 +31,7 @@ exec fzf \
   --disabled \
   --read0 \
   --query "$*" \
-  --prompt 'minnow> ' \
+  --prompt 'ams> ' \
   --header 'Everything syntax: ext:pdf  size:>10mb  dm:today  !word  a|b  <a b>' \
   --bind "start:reload:$search" \
   --bind "change:reload:sleep 0.05; $search" \
