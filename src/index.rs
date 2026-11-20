@@ -148,7 +148,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub config: u64,
     /// When each root was last walked completely, for scheduled rescans
-    /// that were missed while File Minnow was not running.
+    /// that were missed while Amalgam Search was not running.
     #[serde(default)]
     pub walked: Vec<(Vec<u8>, u64)>,
 }
@@ -615,7 +615,7 @@ fn scan_list(
 /// (and watched) again, but only the folders whose modification time
 /// changed since the index was saved are read; the others keep their saved
 /// entries. That is one `stat` per folder instead of one per entry. A file
-/// changed in place while File Minnow was not running does not change its
+/// changed in place while Amalgam Search was not running does not change its
 /// folder, so it keeps its old size and date until the next full walk (the
 /// scheduled rescan). Returns None when interrupted.
 pub fn quick_scan(

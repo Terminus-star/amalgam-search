@@ -1,5 +1,5 @@
 //! The window for renaming several results at once: a rule, a preview of
-//! every new name, then Rename. File Minnow applies the renames and keeps
+//! every new name, then Rename. Amalgam Search applies the renames and keeps
 //! them for Edit > Undo.
 use crate::rename::{self, Case, Item, Options, Planned, Rule};
 use gtk::prelude::*;

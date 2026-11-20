@@ -240,10 +240,10 @@ struct Tray {
 }
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
-        "file-minnow".into()
+        "amalgam-search".into()
     }
     fn title(&self) -> String {
-        "File Minnow".into()
+        "Amalgam Search".into()
     }
     fn activate(&mut self, _x: i32, _y: i32) {
         self.emitter
@@ -269,7 +269,7 @@ impl ksni::Tray for Tray {
             .into()
         };
         vec![
-            item("Show File Minnow", WindowAction::Show { query: None }),
+            item("Show Amalgam Search", WindowAction::Show { query: None }),
             item("Hide window", WindowAction::Hide),
             ksni::MenuItem::Separator,
             item(
@@ -283,7 +283,7 @@ impl ksni::Tray for Tray {
             item("Rescan folders", WindowAction::Rescan),
             item("Settings", WindowAction::Settings),
             ksni::MenuItem::Separator,
-            item("Quit File Minnow", WindowAction::Quit),
+            item("Quit Amalgam Search", WindowAction::Quit),
         ]
     }
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
@@ -356,7 +356,7 @@ impl Integration {
                     ))),
                 }
             } else {
-                match X11Hotkey::start(&settings.global_shortcut,self.emitter.clone()){Ok(h)=>{self.hotkey=Some(h);self.emitter.emit(Event::HotkeyStatus(format!("{} (X11)",settings.global_shortcut)));},Err(e)=>self.emitter.emit(Event::HotkeyStatus(format!("Global shortcut unavailable: {e}. Choose another binding or assign 'file-minnow toggle' in your desktop keyboard settings.")))}
+                match X11Hotkey::start(&settings.global_shortcut,self.emitter.clone()){Ok(h)=>{self.hotkey=Some(h);self.emitter.emit(Event::HotkeyStatus(format!("{} (X11)",settings.global_shortcut)));},Err(e)=>self.emitter.emit(Event::HotkeyStatus(format!("Global shortcut unavailable: {e}. Choose another binding or assign 'ams toggle' in your desktop keyboard settings.")))}
             }
         }
         self.last = Some(key);
@@ -626,7 +626,7 @@ impl PortalHotkey {
                         portal
                             .bind_shortcuts(
                                 &session,
-                                &[NewShortcut::new("toggle", "Show or hide File Minnow")
+                                &[NewShortcut::new("toggle", "Show or hide Amalgam Search")
                                     .preferred_trigger(Some(trigger.as_str()))],
                                 None,
                                 Default::default(),
@@ -659,7 +659,7 @@ impl PortalHotkey {
                 result
             });
             if let Err(e) = result {
-                emitter.emit(Event::HotkeyStatus(format!("Wayland shortcut portal unavailable: {e}. Assign 'file-minnow toggle' in desktop keyboard settings.")));
+                emitter.emit(Event::HotkeyStatus(format!("Wayland shortcut portal unavailable: {e}. Assign 'ams toggle' in desktop keyboard settings.")));
             }
         });
         Ok(Self { stop })

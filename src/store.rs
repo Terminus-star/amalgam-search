@@ -11,13 +11,54 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn default_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("XDG_CACHE_HOME").filter(|p| Path::new(p).is_absolute()) {
-        PathBuf::from(p).join("file-minnow")
-    } else {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
-            .join(".cache/file-minnow")
+/// The folder name under the XDG cache, config and runtime folders.
+pub const APP_DIR: &str = "amalgam-search";
+/// Those folders' name before the app was renamed; see `migrate_old_name`.
+const OLD_APP_DIR: &str = "file-minnow";
+
+/// `$XDG_CACHE_HOME`, else `~/.cache`.
+pub fn cache_home() -> PathBuf {
+    match std::env::var_os("XDG_CACHE_HOME").filter(|p| Path::new(p).is_absolute()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".cache")
+        }
     }
+}
+pub fn default_dir() -> PathBuf {
+    cache_home().join(APP_DIR)
+}
+/// Copies the index and settings kept under the app's previous name the
+/// first time the new folders don't exist, so nothing has to be rescanned.
+/// It copies rather than moves, so an installed copy under the old name keeps
+/// working. Each folder is filled under a temporary name and then renamed,
+/// so an interrupted copy is simply redone on the next start.
+pub fn migrate_old_name(cache_home: &Path, config_home: &Path) -> Result<()> {
+    for (home, files) in [
+        (cache_home, &["index.bin", "journal.log"][..]),
+        (
+            config_home,
+            &["settings.json", "history.json", "window.json"][..],
+        ),
+    ] {
+        let (old, new) = (home.join(OLD_APP_DIR), home.join(APP_DIR));
+        if new.exists() || !old.is_dir() {
+            continue;
+        }
+        let partial = home.join(format!("{APP_DIR}.migrating"));
+        let _ = fs::remove_dir_all(&partial);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&partial)?;
+        for file in files {
+            if old.join(file).is_file() {
+                fs::copy(old.join(file), partial.join(file))?;
+            }
+        }
+        fs::rename(&partial, &new)?;
+    }
+    Ok(())
 }
 pub fn prepare(dir: &Path) -> Result<PathBuf> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -45,7 +86,7 @@ pub fn socket_path(dir: &Path, name: &str) -> PathBuf {
         .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
             (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
         });
-    let folder = runtime.join("file-minnow");
+    let folder = runtime.join(APP_DIR);
     let _ = DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -357,6 +398,36 @@ pub fn load(dir: &Path) -> Result<Snapshot> {
 mod tests {
     use super::*;
     use crate::index::Entry;
+    #[test]
+    fn migrates_the_old_folders_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let (cache, config) = (temp.path().join("cache"), temp.path().join("config"));
+        for dir in [cache.join(OLD_APP_DIR), config.join(OLD_APP_DIR)] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(cache.join(OLD_APP_DIR).join("index.bin"), b"index").unwrap();
+        fs::write(cache.join(OLD_APP_DIR).join("writer.lock"), b"").unwrap();
+        fs::write(config.join(OLD_APP_DIR).join("settings.json"), b"{}").unwrap();
+        migrate_old_name(&cache, &config).unwrap();
+        let new_index = cache.join(APP_DIR).join("index.bin");
+        assert_eq!(fs::read(&new_index).unwrap(), b"index");
+        assert_eq!(
+            fs::read(config.join(APP_DIR).join("settings.json")).unwrap(),
+            b"{}"
+        );
+        assert!(
+            !cache.join(APP_DIR).join("writer.lock").exists(),
+            "locks stay behind"
+        );
+        assert!(
+            cache.join(OLD_APP_DIR).join("index.bin").exists(),
+            "copied, not moved"
+        );
+        // Once the new folders exist they are never overwritten.
+        fs::write(cache.join(OLD_APP_DIR).join("index.bin"), b"newer").unwrap();
+        migrate_old_name(&cache, &config).unwrap();
+        assert_eq!(fs::read(&new_index).unwrap(), b"index");
+    }
     /// Writes `snapshot` in the 0.8 layout (FMNIDX03: no item counts).
     fn save_03(dir: &Path, snapshot: &Snapshot) {
         let mut out = Vec::new();

@@ -1,4 +1,4 @@
-//! "Search Here with File Minnow" in file managers' folder menus, added or
+//! "Search Here with Amalgam Search" in file managers' folder menus, added or
 //! removed for the current user from Options. The packages install it for
 //! Nemo and Dolphin system-wide; Nautilus (GNOME Files), Caja and Thunar keep
 //! such entries per user, so they are only added when the user asks.
@@ -24,9 +24,9 @@ pub const MANAGERS: [Manager; 5] = [
     Manager::Thunar,
     Manager::Dolphin,
 ];
-const NAME: &str = "Search Here with File Minnow";
-/// Marks File Minnow's entry among the user's Thunar actions.
-const THUNAR_ID: &str = "file-minnow-search-here";
+const NAME: &str = "Search Here with Amalgam Search";
+/// Marks Amalgam Search's entry among the user's Thunar actions.
+const THUNAR_ID: &str = "amalgam-search-here";
 
 /// Where per-user and system-wide files live (the XDG base directories).
 #[derive(Clone, Debug)]
@@ -66,18 +66,18 @@ impl Locations {
         }
     }
 }
-/// `file-minnow` when that name on the PATH is this program, else the full
+/// `ams` when that name on the PATH is this program, else the full
 /// path of this program (a portable install outside the PATH).
 fn program() -> PathBuf {
     let Ok(current) = std::env::current_exe().and_then(fs::canonicalize) else {
-        return PathBuf::from("file-minnow");
+        return PathBuf::from("ams");
     };
     let on_path = std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path)
-            .any(|dir| fs::canonicalize(dir.join("file-minnow")).is_ok_and(|p| p == current))
+            .any(|dir| fs::canonicalize(dir.join("ams")).is_ok_and(|p| p == current))
     });
     if on_path {
-        PathBuf::from("file-minnow")
+        PathBuf::from("ams")
     } else {
         current
     }
@@ -115,10 +115,10 @@ impl Manager {
     /// The file holding the entry, relative to a data or config directory.
     fn relative(self) -> PathBuf {
         PathBuf::from(match self {
-            Self::Nautilus => "nautilus/scripts/Search Here with File Minnow",
-            Self::Caja => "caja/scripts/Search Here with File Minnow",
-            Self::Nemo => "nemo/actions/file-minnow-search-here.nemo_action",
-            Self::Dolphin => "kio/servicemenus/file-minnow-search-here.desktop",
+            Self::Nautilus => "nautilus/scripts/Search Here with Amalgam Search",
+            Self::Caja => "caja/scripts/Search Here with Amalgam Search",
+            Self::Nemo => "nemo/actions/amalgam-search-here.nemo_action",
+            Self::Dolphin => "kio/servicemenus/amalgam-search-here.desktop",
             Self::Thunar => "Thunar/uca.xml",
         })
     }
@@ -174,7 +174,7 @@ impl Manager {
                 };
                 (
                     format!(
-                        "#!/bin/sh\n# Added by File Minnow (Options > Interface); remove it there.\n\
+                        "#!/bin/sh\n# Added by Amalgam Search (Options > Interface); remove it there.\n\
                          # Searches the selected folder, or else the folder that is open.\n\
                          folder=$(printf '%s\\n' \"${selected}\" | head -n 1)\n\
                          [ -d \"$folder\" ] || folder=$(pwd)\n\
@@ -255,7 +255,7 @@ fn xml_escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-/// The user's Thunar actions with File Minnow's added. Without a file of
+/// The user's Thunar actions with Amalgam Search's added. Without a file of
 /// their own, Thunar uses the system's default actions (such as "Open
 /// Terminal Here"); those are copied first so they stay.
 fn thunar_with_action(at: &Locations, file: &Path, program: &str) -> Result<String> {
@@ -282,7 +282,7 @@ fn thunar_with_action(at: &Locations, file: &Path, program: &str) -> Result<Stri
         .context("Unreadable Thunar actions")?;
     Ok(format!("{}{action}{}", &text[..end], &text[end..]))
 }
-/// The Thunar actions without File Minnow's, if it was there.
+/// The Thunar actions without Amalgam Search's, if it was there.
 fn without_thunar_action(text: &str) -> Option<String> {
     let id = text.find(THUNAR_ID)?;
     let start = text[..id].rfind("<action>")?;
@@ -300,7 +300,7 @@ mod tests {
             config_home: temp.join("config"),
             data_dirs: vec![temp.join("system-data")],
             config_dirs: vec![temp.join("system-config")],
-            program: PathBuf::from("/opt/File Minnow/file-minnow"),
+            program: PathBuf::from("/opt/Amalgam Search/ams"),
         }
     }
     #[test]
@@ -313,9 +313,9 @@ mod tests {
             let file = manager.user_file(&at);
             let text = fs::read_to_string(&file).unwrap();
             let program = if manager == Manager::Dolphin {
-                "\"/opt/File Minnow/file-minnow\""
+                "\"/opt/Amalgam Search/ams\""
             } else {
-                "'/opt/File Minnow/file-minnow'"
+                "'/opt/Amalgam Search/ams'"
             };
             assert!(text.contains(&format!("{program} show --in")), "{text}");
             assert!(manager.state_with(&at, true).user, "{manager:?}");
@@ -371,16 +371,16 @@ mod tests {
         let at = locations(temp.path());
         let nemo = temp
             .path()
-            .join("system-data/nemo/actions/file-minnow-search-here.nemo_action");
+            .join("system-data/nemo/actions/amalgam-search-here.nemo_action");
         fs::create_dir_all(nemo.parent().unwrap()).unwrap();
         fs::write(&nemo, "x").unwrap();
         assert!(Manager::Nemo.state_with(&at, true).system);
         assert!(!Manager::Dolphin.state_with(&at, true).system);
         assert_eq!(
-            quoted(Path::new("/usr/bin/file-minnow"), false).unwrap(),
-            "/usr/bin/file-minnow"
+            quoted(Path::new("/usr/bin/ams"), false).unwrap(),
+            "/usr/bin/ams"
         );
-        assert!(quoted(Path::new("/tmp/it's/file-minnow"), false).is_err());
-        assert!(quoted(Path::new("/tmp/$x/file-minnow"), true).is_err());
+        assert!(quoted(Path::new("/tmp/it's/ams"), false).is_err());
+        assert!(quoted(Path::new("/tmp/$x/ams"), true).is_err());
     }
 }

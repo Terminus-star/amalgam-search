@@ -28,7 +28,7 @@ pub fn guess_type(name: &Path) -> (glib::GString, bool) {
     }
 }
 
-/// Whether File Minnow runs as a confined snap. A snap cannot start the
+/// Whether Amalgam Search runs as a confined snap. A snap cannot start the
 /// computer's other programs or call the file manager directly, so opening
 /// files, showing them in their folder and the trash go through the desktop
 /// portals, and menu entries that run programs are left out.
@@ -98,10 +98,10 @@ pub fn autostart_path() -> Option<PathBuf> {
         .filter(|d| Path::new(d).is_absolute())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config.join("autostart/file-minnow.desktop"))
+    Some(config.join("autostart/amalgam-search.desktop"))
 }
 
-/// Whether File Minnow starts at login: our entry exists and is not
+/// Whether Amalgam Search starts at login: our entry exists and is not
 /// switched off by the desktop's own startup settings.
 pub fn autostart_enabled() -> bool {
     autostart_path().is_some_and(|p| autostart_enabled_at(&p))
@@ -151,12 +151,12 @@ fn set_autostart_at(path: &Path, enabled: bool, data_dir: Option<&Path>) -> Resu
             _ => return Ok(()),
         }
     }
-    let exe = std::env::current_exe().context("Cannot locate the File Minnow program")?;
-    let on_path = crate::actions::find_program("file-minnow")
+    let exe = std::env::current_exe().context("Cannot locate the Amalgam Search program")?;
+    let on_path = crate::actions::find_program("ams")
         .and_then(|p| p.canonicalize().ok())
         .is_some_and(|p| exe.canonicalize().is_ok_and(|e| e == p));
     let mut exec = if on_path {
-        "file-minnow".to_owned()
+        "ams".to_owned()
     } else {
         exec_arg(&exe.to_string_lossy())
     };
@@ -165,7 +165,7 @@ fn set_autostart_at(path: &Path, enabled: bool, data_dir: Option<&Path>) -> Resu
         exec.push_str(&exec_arg(&dir.to_string_lossy()));
     }
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=File Minnow\nComment=Start file search in the background\nExec={exec} gui --hidden\nIcon=file-minnow\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Amalgam Search\nComment=Start file search in the background\nExec={exec} gui --hidden\nIcon=file-minnow\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -175,8 +175,8 @@ fn set_autostart_at(path: &Path, enabled: bool, data_dir: Option<&Path>) -> Resu
 }
 
 /// Opens files with an application. Desktop applications get /dev/null
-/// for input and output, so a browser or editor started from File Minnow
-/// does not write its messages into the terminal File Minnow runs in.
+/// for input and output, so a browser or editor started from Amalgam Search
+/// does not write its messages into the terminal Amalgam Search runs in.
 pub fn launch(
     info: &gio::AppInfo,
     paths: &[PathBuf],
@@ -426,11 +426,11 @@ mod tests {
 
     #[test]
     fn autostart_entries() {
-        assert_eq!(exec_arg("/usr/bin/file-minnow"), "/usr/bin/file-minnow");
+        assert_eq!(exec_arg("/usr/bin/ams"), "/usr/bin/ams");
         assert_eq!(exec_arg("/home/a b/x"), "\"/home/a b/x\"");
         assert_eq!(exec_arg("/p/$x\"%"), "\"/p/\\$x\\\"%%\"");
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("autostart/file-minnow.desktop");
+        let path = temp.path().join("autostart/amalgam-search.desktop");
         assert!(!autostart_enabled_at(&path));
         set_autostart_at(&path, true, Some(Path::new("/data dir"))).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

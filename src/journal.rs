@@ -1,6 +1,6 @@
 //! A history of what changed in the indexed folders: files and folders
 //! created, deleted, changed, moved or renamed, as the indexer noticed them
-//! (live, or at start-up for changes made while File Minnow was not
+//! (live, or at start-up for changes made while Amalgam Search was not
 //! running). Found by comparing the index before and after each update;
 //! kept in `journal.log` in the data folder for 30 days.
 use crate::{
@@ -40,7 +40,7 @@ impl Action {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
-    /// When File Minnow noticed it (seconds since the epoch).
+    /// When Amalgam Search noticed it (seconds since the epoch).
     #[serde(rename = "t")]
     pub time: i64,
     #[serde(rename = "a")]

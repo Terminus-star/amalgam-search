@@ -1,5 +1,5 @@
 //! Everything file lists (`.efu`): CSV with a header, as voidtools documents
-//! them. File Minnow writes them (Export Results, `search --efu`) and can
+//! them. Amalgam Search writes them (Export Results, `search --efu`) and can
 //! index one as a folder: a list made on a server or of a drive that is
 //! put away, with the list's paths shown under a local folder.
 use crate::index::{Entry, Kind};

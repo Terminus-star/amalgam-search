@@ -141,7 +141,7 @@ pub(crate) enum Message {
     Preview(u64, PreviewContent),
     /// The selection settled: load the preview.
     LoadPreview,
-    /// Renames finished (File Minnow's own, which Edit > Undo can revert).
+    /// Renames finished (Amalgam Search's own, which Edit > Undo can revert).
     Renamed(rename::Outcome),
     /// These paths went to the Trash; the text summarizes the result.
     Trashed(Vec<PathBuf>, String),
@@ -490,13 +490,13 @@ pub fn run_with_options(roots: Vec<PathBuf>, dir: PathBuf, launch: LaunchOptions
         return Ok(());
     };
     gtk::init().map_err(|e| anyhow::anyhow!("Cannot open the desktop display: {e}"))?;
-    glib::set_application_name("File Minnow");
+    glib::set_application_name("Amalgam Search");
     let application = gtk::Application::new(
-        Some("org.fileminnow.FileMinnow"),
+        Some("io.github.terminus_star.Amalgam"),
         gio::ApplicationFlags::NON_UNIQUE,
     );
     application.register(None::<&gio::Cancellable>)?;
-    gdk::set_program_class("FileMinnow");
+    gdk::set_program_class("Amalgam");
     let gtk_settings = gtk::Settings::default().expect("GTK settings");
     let system_theme = gtk_settings.property::<String>("gtk-theme-name");
     let system_dark = gtk_settings.property::<bool>("gtk-application-prefer-dark-theme");
@@ -516,7 +516,7 @@ pub fn run_with_options(roots: Vec<PathBuf>, dir: PathBuf, launch: LaunchOptions
     });
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_application(Some(&application));
-    window.set_title("File Minnow");
+    window.set_title("Amalgam Search");
     window.set_default_size(960, 640);
     window.set_position(gtk::WindowPosition::Center);
     // Every window (Options, dialogs) uses the application icon.
@@ -1533,7 +1533,7 @@ fn build_menus(app: &AppRef, bar: &gtk::MenuBar) {
                         let d = gtk::AboutDialog::new();
                         d.set_transient_for(Some(&a.window));
                         d.set_modal(true);
-                        d.set_program_name("File Minnow");
+                        d.set_program_name("Amalgam Search");
                         d.set_version(Some(env!("CARGO_PKG_VERSION")));
                         d.set_comments(Some("Fast local file search"));
                         d.connect_response(|d, _| d.close());
@@ -1791,7 +1791,7 @@ fn separator(menu: &gtk::Menu) {
         menu.append(&gtk::SeparatorMenuItem::new());
     }
 }
-/// The right-click menu: File Minnow's own items, the applications that
+/// The right-click menu: Amalgam Search's own items, the applications that
 /// open the selection, the usual file manager operations, then the
 /// file manager's actions and scripts (see `actions`), as in Nemo.
 fn popup(w: &AppWeak, event: Option<&gdk::EventButton>) {
@@ -1864,7 +1864,7 @@ fn popup(w: &AppWeak, event: Option<&gdk::EventButton>) {
     {
         let folder = item.path.clone();
         let w = w.clone();
-        menu_item(&menu, "_Browse in File Minnow", None, move || {
+        menu_item(&menu, "_Browse in Amalgam Search", None, move || {
             with_app(&w, |a| {
                 a.browse(&folder);
             })
@@ -2405,7 +2405,7 @@ impl App {
         );
         dialog.set_modal(true);
         dialog.set_do_overwrite_confirmation(true);
-        dialog.set_current_name("file-minnow-results.csv");
+        dialog.set_current_name("amalgam-search-results.csv");
         for (name, pattern) in [
             ("CSV (name, path, size, dates, type)", "*.csv"),
             ("Text, one full path per line", "*.txt"),
@@ -3609,7 +3609,7 @@ impl App {
             self.error(&e.to_string());
         }
     }
-    /// The file manager's properties window; File Minnow's summary when no
+    /// The file manager's properties window; Amalgam Search's summary when no
     /// file manager provides one.
     fn properties(&mut self) {
         let paths = self.selected_paths();

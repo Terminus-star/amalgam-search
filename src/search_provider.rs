@@ -1,7 +1,7 @@
-//! File Minnow results in the desktop's own search: GNOME Shell's overview
+//! Amalgam Search results in the desktop's own search: GNOME Shell's overview
 //! (org.gnome.Shell.SearchProvider2) and KDE's KRunner (org.kde.krunner1).
-//! D-Bus starts `file-minnow search-provider` when the desktop first asks;
-//! it answers from the running File Minnow when there is one, otherwise from
+//! D-Bus starts `ams search-provider` when the desktop first asks;
+//! it answers from the running Amalgam Search when there is one, otherwise from
 //! the saved index, and exits after a minute without questions.
 use crate::{
     index::{Entry, Kind, Snapshot},
@@ -20,9 +20,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub const BUS_NAME: &str = "org.fileminnow.FileMinnow.SearchProvider";
-pub const GNOME_PATH: &str = "/org/fileminnow/FileMinnow/SearchProvider";
-pub const KRUNNER_PATH: &str = "/org/fileminnow/FileMinnow/KRunner";
+pub const BUS_NAME: &str = "io.github.terminus_star.Amalgam.SearchProvider";
+pub const GNOME_PATH: &str = "/io/github/terminus_star/Amalgam/SearchProvider";
+pub const KRUNNER_PATH: &str = "/io/github/terminus_star/Amalgam/KRunner";
 const GNOME_XML: &str = r#"<node><interface name="org.gnome.Shell.SearchProvider2">
 <method name="GetInitialResultSet"><arg type="as" name="terms" direction="in"/><arg type="as" name="results" direction="out"/></method>
 <method name="GetSubsearchResultSet"><arg type="as" name="previous_results" direction="in"/><arg type="as" name="terms" direction="in"/><arg type="as" name="results" direction="out"/></method>
@@ -43,10 +43,10 @@ const RESULTS: usize = 20;
 const CANDIDATES: usize = 300;
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 
-/// Answers searches from the running File Minnow or the saved index.
+/// Answers searches from the running Amalgam Search or the saved index.
 pub struct Searcher {
     dir: PathBuf,
-    /// The saved index while no File Minnow is running, with its file time.
+    /// The saved index while no Amalgam Search is running, with its file time.
     saved: Mutex<Option<(SystemTime, Arc<Snapshot>)>>,
 }
 impl Searcher {
@@ -219,9 +219,9 @@ impl Provider {
             self.open(&parent.uri());
         }
     }
-    /// Opens File Minnow with the search.
+    /// Opens Amalgam Search with the search.
     fn launch_search(&self, text: &str) {
-        let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("file-minnow"));
+        let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ams"));
         let mut command = std::process::Command::new(program);
         if let Some(dir) = &self.data_dir {
             command.arg("--data-dir").arg(dir);

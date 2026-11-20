@@ -145,7 +145,7 @@ pub fn thumbnail(
             return Some(fit(pixbuf, size));
         }
     }
-    let failed = root.join("fail/file-minnow").join(&name);
+    let failed = root.join("fail/amalgam-search").join(&name);
     if load_valid(&failed, mtime).is_some() {
         return None;
     }
@@ -233,7 +233,7 @@ fn run_thumbnailer(exec: &str, path: &Path, uri: &str, size: i32) -> Option<Pixb
 fn tempfile_dir() -> Option<PathBuf> {
     let base = glib::user_runtime_dir();
     let dir = base.join(format!(
-        "file-minnow-thumbnail-{}-{}",
+        "amalgam-search-thumbnail-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -264,7 +264,7 @@ fn store(pixbuf: &Pixbuf, file: &Path, uri: &str, mtime: i64) {
         &[
             ("tEXt::Thumb::URI", uri),
             ("tEXt::Thumb::MTime", &mtime.to_string()),
-            ("tEXt::Software", "File Minnow"),
+            ("tEXt::Software", "Amalgam Search"),
         ],
     );
     if saved.is_ok() {
@@ -313,7 +313,7 @@ mod tests {
         assert!(thumbnail(&other, "application/octet-stream", 128, &none).is_none());
         assert!(
             temp.path()
-                .join("cache/thumbnails/fail/file-minnow")
+                .join("cache/thumbnails/fail/amalgam-search")
                 .read_dir()
                 .unwrap()
                 .count()

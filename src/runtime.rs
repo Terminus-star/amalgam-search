@@ -303,7 +303,7 @@ fn watch_mounts(tx: mpsc::SyncSender<Command>, wake: thread::Thread, stop: Arc<A
         return;
     };
     let _ = thread::Builder::new()
-        .name("file-minnow-mounts".into())
+        .name("ams-mounts".into())
         .spawn(move || {
             let mut poll = libc::pollfd {
                 fd: file.as_raw_fd(),
@@ -425,7 +425,7 @@ fn reset_deadlines(config: &IndexConfig, deadlines: &mut BTreeMap<PathBuf, u64>)
     }
 }
 /// After a start-up catch-up, how long a scheduled rescan that was missed
-/// while File Minnow was not running waits, so it does not compete with
+/// while Amalgam Search was not running waits, so it does not compete with
 /// the rest of the login.
 const MISSED_RESCAN_DELAY: u64 = 600;
 fn catch_up_missed_rescans(

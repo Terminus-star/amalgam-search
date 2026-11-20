@@ -1,5 +1,5 @@
 //! Renaming many files at once from one rule, with a preview of every new
-//! name, and undoing File Minnow's own renames and moves to the Trash.
+//! name, and undoing Amalgam Search's own renames and moves to the Trash.
 use anyhow::{Context, Result, bail};
 use regex::{Regex, RegexBuilder};
 use std::{
@@ -387,7 +387,7 @@ pub fn apply(changes: &[(PathBuf, PathBuf)]) -> Outcome {
     outcome
 }
 
-/// One step File Minnow can take back.
+/// One step Amalgam Search can take back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Undo {
     /// Files renamed from the first path to the second.

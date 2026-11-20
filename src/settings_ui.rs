@@ -17,7 +17,7 @@ pub struct OptionsWindow {
 impl OptionsWindow {
     pub fn new(parent: &gtk::Window, settings: Settings, record: impl Fn(bool) + 'static) -> Self {
         let dialog = gtk::Dialog::with_buttons(
-            Some("File Minnow Options"),
+            Some("Amalgam Search Options"),
             Some(parent),
             gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
             &[
@@ -524,7 +524,7 @@ fn folders(dialog: &gtk::Dialog, draft: Rc<RefCell<Settings>>, error: gtk::Label
     let add = gtk::Button::with_label("Add Folder…");
     let add_list = gtk::Button::with_label("Add File List…");
     add_list.set_tooltip_text(Some(
-        "Index an Everything file list (.efu), such as one made on a server with “file-minnow search --efu”, or a catalogue of a drive you keep elsewhere.",
+        "Index an Everything file list (.efu), such as one made on a server with “ams search --efu”, or a catalogue of a drive you keep elsewhere.",
     ));
     let remove = gtk::Button::with_label("Remove");
     buttons.pack_start(&add, false, false, 0);
@@ -1099,7 +1099,7 @@ fn search(draft: Rc<RefCell<Settings>>) -> gtk::Box {
         fresh.connect_toggled(move |b| d.borrow_mut().ui.clear_search_on_open = b.is_active());
     }
     page.pack_start(&fresh, false, false, 6);
-    let inside = gtk::CheckButton::with_label("Open folders inside File Minnow");
+    let inside = gtk::CheckButton::with_label("Open folders inside Amalgam Search");
     inside.set_active(draft.borrow().ui.open_folders_inside);
     inside.set_tooltip_text(Some(
         "Enter or a double-click on a folder lists what is in it, like a file manager. Backspace or Alt+Up goes to the parent folder, Alt+Left back. Open Containing Folder still opens the file manager.",
@@ -1291,10 +1291,10 @@ fn appearance(draft: Rc<RefCell<Settings>>, autostart: Rc<Cell<bool>>) -> gtk::B
         });
     }
     page.pack_start(&caption("Fonts, selection colors, buttons and dialogs use the native desktop toolkit. Animations and kinetic scrolling are disabled."),false,false,4);
-    let login = gtk::CheckButton::with_label("Start File Minnow at login (in the tray)");
+    let login = gtk::CheckButton::with_label("Start Amalgam Search at login (in the tray)");
     login.set_active(autostart.get());
     login.set_tooltip_text(Some(
-        "Adds File Minnow to your desktop's startup applications, so the global shortcut works right after login.",
+        "Adds Amalgam Search to your desktop's startup applications, so the global shortcut works right after login.",
     ));
     login.connect_toggled(move |b| autostart.set(b.is_active()));
     page.pack_start(&login, false, false, 0);
@@ -1330,13 +1330,13 @@ fn appearance(draft: Rc<RefCell<Settings>>, autostart: Rc<Cell<bool>>) -> gtk::B
     page.pack_start(&search_here(), false, false, 8);
     page
 }
-/// "Search Here with File Minnow" in the folder menus of the installed file
+/// "Search Here with Amalgam Search" in the folder menus of the installed file
 /// managers: added or removed at once, for this user only.
 fn search_here() -> gtk::Box {
     use crate::integrations::{Locations, MANAGERS};
     let section = gtk::Box::new(gtk::Orientation::Vertical, 4);
     section.pack_start(
-        &caption("“Search Here with File Minnow” in the folder menu of your file manager:"),
+        &caption("“Search Here with Amalgam Search” in the folder menu of your file manager:"),
         false,
         false,
         0,

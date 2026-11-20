@@ -87,7 +87,7 @@ impl Watcher {
         let events_map = map.clone();
         let mut event_watches = watches.clone();
         let thread = thread::Builder::new()
-            .name("file-minnow-watch".into())
+            .name("ams-watch".into())
             .spawn(move || {
                 let mut buffer = vec![0_u8; 64 * 1024];
                 let mut poll = [

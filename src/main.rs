@@ -112,6 +112,11 @@ enum Command {
 fn main() -> Result<()> {
     let args = Args::parse();
     let custom_dir = args.data_dir.clone();
+    if custom_dir.is_none()
+        && let Err(e) = store::migrate_old_name(&store::cache_home(), &config::config_home())
+    {
+        eprintln!("Could not copy the index and settings from the previous name: {e:#}");
+    }
     let dir = store::prepare(&args.data_dir.unwrap_or_else(store::default_dir))?;
     match args.command.unwrap_or(Command::Gui {
         root: Vec::new(),
@@ -203,7 +208,7 @@ fn main() -> Result<()> {
             } else {
                 let s = store::load(&dir)?;
                 if s.generation == 0 {
-                    bail!("No index yet. Run: file-minnow index --root /your/folder");
+                    bail!("No index yet. Run: ams index --root /your/folder");
                 }
                 query::search(&s, &req, None)?
             };

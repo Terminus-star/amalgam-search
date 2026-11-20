@@ -536,7 +536,7 @@ pub struct UiConfig {
     /// User-defined type filters (Options → Filters), shown after the
     /// built-in ones beside the search box.
     pub filters: Vec<Filter>,
-    /// Opening a folder lists it in File Minnow (`parent:` search) instead
+    /// Opening a folder lists it in Amalgam Search (`parent:` search) instead
     /// of opening the file manager.
     pub open_folders_inside: bool,
 }
@@ -636,6 +636,16 @@ impl Settings {
     }
 }
 
+/// `$XDG_CONFIG_HOME`, else `~/.config`.
+pub fn config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        })
+}
+
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     pub path: PathBuf,
@@ -648,13 +658,9 @@ impl ConfigStore {
         let default = crate::store::default_dir();
         let is_default = fs::canonicalize(&default).unwrap_or(default) == data_dir;
         let path = if is_default {
-            let base = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| {
-                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-                });
-            base.join("file-minnow/settings.json")
+            config_home()
+                .join(crate::store::APP_DIR)
+                .join("settings.json")
         } else {
             data_dir.join("settings.json")
         };

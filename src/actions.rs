@@ -1,7 +1,7 @@
 //! The file manager's own right-click items: custom actions and scripts.
 //!
 //! Linux has no shared context-menu API like the Windows shell; each file
-//! manager reads its own plain files. File Minnow reads the formats of the
+//! manager reads its own plain files. Amalgam Search reads the formats of the
 //! desktop's default file manager (all of them when it is not recognised):
 //!
 //! - Nemo (Cinnamon): `*.nemo_action` in `nemo/actions` under the XDG data
@@ -1249,7 +1249,7 @@ mod tests {
         );
         assert!(!folders[0].applies(&[item("/d", true, "inode/directory")], &has));
         assert!(folders[0].applies(&[item("/d/f", false, "application/x-zerosize")], &has));
-        // Conditions File Minnow cannot evaluate hide the menu.
+        // Conditions Amalgam Search cannot evaluate hide the menu.
         assert!(
             Action::parse_kde(
                 "[Desktop Entry]\nMimeType=all/all;\nX-KDE-ShowIfRunning=org.kde.konsole\nActions=a;\n[Desktop Action a]\nName=A\nExec=a\n",
