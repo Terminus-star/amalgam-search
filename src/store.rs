@@ -1,6 +1,6 @@
 use crate::{
-    index::{Kind, Snapshot},
-    table::{Dirs, NO_DIR, Row, Table},
+    index::Snapshot,
+    table::{Dirs, NO_DIR, RAW_ROW_BYTES, Sections, StoredParts, Table},
 };
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
@@ -10,6 +10,11 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+
+mod legacy;
+mod map;
+mod sections;
+use sections::{put_rows, put_u32s, take_bytes, take_rows, take_u32s};
 
 /// The folder name under the XDG cache, config and runtime folders.
 pub const APP_DIR: &str = "amalgam-search";
@@ -105,12 +110,18 @@ pub fn writer_lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 const INDEX: &str = "index.bin";
-const MAGIC: &[u8; 8] = b"FMNIDX04";
-/// The previous layout, without item counts: still read, and the counts
-/// computed on load.
+/// Header, then a zstd-compressed body of raw table sections (see
+/// `sections`) and the checksum of everything before it.
+const MAGIC: &[u8; 8] = b"FMNIDX05";
+/// The uncompressed layouts before it (`legacy`): still read, then replaced
+/// by the next save. FMNIDX03 has no item counts; they are computed on load.
+const MAGIC_04: &[u8; 8] = b"FMNIDX04";
 const MAGIC_03: &[u8; 8] = b"FMNIDX03";
 /// Earlier layouts of the same file; only a cache, so they are rebuilt.
 const OLD_MAGICS: [&[u8; 8]; 1] = [b"FMNIDX02"];
+/// zstd level: 1 compresses this data about as well as higher levels in a
+/// fraction of the time.
+const ZSTD_LEVEL: i32 = 1;
 /// Files from older versions. They are only a cache, so they are deleted.
 const LEGACY: [&str; 4] = [
     "index.sqlite",
@@ -153,251 +164,388 @@ pub fn quarantine(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A fast, order-sensitive checksum; it detects truncation and corruption,
-/// not deliberate tampering (the file is private to the user).
-struct Checksum(u64);
-impl Checksum {
-    fn update(&mut self, bytes: &[u8]) {
+/// A fast, order-sensitive checksum of a byte stream, the same however the
+/// stream is split into writes or reads. It detects truncation and
+/// corruption, not deliberate tampering (the file is private to the user).
+struct StreamSum {
+    state: u64,
+    tail: [u8; 8],
+    tail_len: usize,
+    total: u64,
+}
+impl StreamSum {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    fn new() -> Self {
+        Self {
+            state: 0,
+            tail: [0; 8],
+            tail_len: 0,
+            total: 0,
+        }
+    }
+    fn word(&mut self, word: [u8; 8]) {
+        self.state = (self.state ^ u64::from_le_bytes(word))
+            .wrapping_mul(Self::K)
+            .rotate_left(27);
+    }
+    fn update(&mut self, mut bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        if self.tail_len > 0 {
+            let n = bytes.len().min(8 - self.tail_len);
+            self.tail[self.tail_len..self.tail_len + n].copy_from_slice(&bytes[..n]);
+            self.tail_len += n;
+            bytes = &bytes[n..];
+            if self.tail_len < 8 {
+                return;
+            }
+            self.word(self.tail);
+            self.tail_len = 0;
+        }
         let (words, rest) = bytes.as_chunks::<8>();
         for word in words {
-            let word = u64::from_le_bytes(*word);
-            self.0 = (self.0 ^ word)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .rotate_left(27);
+            self.word(*word);
         }
-        for &byte in rest {
-            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.tail_len = rest.len();
+    }
+    fn finish(mut self) -> u64 {
+        if self.tail_len > 0 {
+            self.tail[self.tail_len..].fill(0);
+            self.word(self.tail);
         }
-        self.0 ^= bytes.len() as u64;
+        (self.state ^ self.total).wrapping_mul(Self::K)
     }
 }
 
-struct Writer<W: Write> {
-    out: W,
-    sum: Checksum,
+/// Passes writes through and sums them.
+struct SumWrite<W: Write> {
+    inner: W,
+    sum: StreamSum,
 }
-impl<W: Write> Writer<W> {
-    fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.sum.update(bytes);
-        self.out.write_all(bytes)?;
-        Ok(())
+impl<W: Write> Write for SumWrite<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.sum.update(&buf[..n]);
+        Ok(n)
     }
-    fn u64(&mut self, value: u64) -> Result<()> {
-        self.bytes(&value.to_le_bytes())
-    }
-    fn block(&mut self, bytes: &[u8]) -> Result<()> {
-        self.u64(bytes.len() as u64)?;
-        self.bytes(bytes)
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
-struct Reader<R: Read> {
-    input: R,
-    sum: Checksum,
-    remaining: u64,
+/// Passes reads through and sums them.
+struct SumRead<R: Read> {
+    inner: R,
+    sum: StreamSum,
 }
-impl<R: Read> Reader<R> {
-    fn bytes(&mut self, len: u64) -> Result<Vec<u8>> {
-        if len > self.remaining {
-            bail!("Index file is truncated");
+impl<R: Read> Read for SumRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.sum.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Identifies one saved `index.bin`: the generation in its header, its
+/// checksum (the last 8 bytes) and its length. `index.map` carries the stamp
+/// of the file it was made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    generation: u64,
+    checksum: u64,
+    bin_len: u64,
+}
+
+/// What the compressed body starts with: how many elements each section has.
+#[derive(Clone, Copy, Debug)]
+struct Counts {
+    names: u64,
+    dirs: u64,
+    dir_bytes: u64,
+    rows: u64,
+    folders: u64,
+    order: u64,
+}
+const COUNTS_BYTES: u64 = 6 * 8;
+impl Counts {
+    fn of(sections: &Sections) -> Self {
+        Self {
+            names: sections.names.len() as u64,
+            dirs: sections.dirs.len() as u64,
+            dir_bytes: sections.dirs.sections().2.len() as u64,
+            rows: sections.rows.len() as u64,
+            folders: sections.folder_rows.len() as u64,
+            order: sections.order.len() as u64,
         }
-        let mut buffer = vec![0; len as usize];
-        self.input.read_exact(&mut buffer)?;
-        self.remaining -= len;
-        self.sum.update(&buffer);
-        Ok(buffer)
     }
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
-    }
-    fn block(&mut self) -> Result<Vec<u8>> {
-        let len = self.u64()?;
-        self.bytes(len)
-    }
-}
-
-const ROW_BYTES: usize = 39;
-const ROW_BYTES_03: usize = 35;
-fn kind_byte(kind: Kind) -> u8 {
-    match kind {
-        Kind::File => 0,
-        Kind::Folder => 1,
-        Kind::Link => 2,
-        Kind::Other => 3,
+    /// The length of the whole uncompressed body, or None if it overflows.
+    fn body_len(&self) -> Option<u64> {
+        let parts = [
+            (self.names, 1),
+            (self.dirs, 8),
+            (self.dir_bytes, 1),
+            (self.rows, RAW_ROW_BYTES as u64),
+            (self.folders, 8),
+            (self.order, 4),
+        ];
+        parts.iter().try_fold(COUNTS_BYTES, |sum, (count, size)| {
+            sum.checked_add(count.checked_mul(*size)?)
+        })
     }
 }
 
 /// Writes the whole snapshot to a temporary file and renames it into place,
 /// so a crash leaves either the previous index or the new one, never a mix.
+/// The mapped cache (`map`) follows; it is only a cache, so failing to write
+/// it does not fail the save.
 pub fn save(dir: &Path, snapshot: &Snapshot) -> Result<()> {
     let target = dir.join(INDEX);
     let temp = dir.join(format!("{INDEX}.tmp-{}", std::process::id()));
-    let result = (|| -> Result<()> {
+    let saved_at = crate::index::now();
+    let result = (|| -> Result<Stamp> {
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(&temp)?;
-        let mut w = Writer {
-            out: BufWriter::with_capacity(1 << 20, file),
-            sum: Checksum(0),
-        };
-        w.out.write_all(MAGIC)?;
+        // Saving needs the name order: build it now rather than on the first
+        // search after the next start.
+        let sections = snapshot.entries.sections();
+        let counts = Counts::of(&sections);
+        let body_len = counts.body_len().context("Index is too large to save")?;
         let mut header = snapshot.header();
-        header.saved_at = crate::index::now();
-        w.block(&serde_json::to_vec(&header)?)?;
-        let (names, dirs, rows) = snapshot.entries.parts();
-        w.u64(dirs.len() as u64)?;
-        for dir in dirs.iter() {
-            w.block(dir)?;
+        header.saved_at = saved_at;
+        let json = serde_json::to_vec(&header)?;
+        let mut out = BufWriter::with_capacity(1 << 20, file);
+        out.write_all(MAGIC)?;
+        let mut out = SumWrite {
+            inner: out,
+            sum: StreamSum::new(),
+        };
+        out.write_all(&snapshot.generation.to_le_bytes())?;
+        out.write_all(&body_len.to_le_bytes())?;
+        out.write_all(&(json.len() as u64).to_le_bytes())?;
+        out.write_all(&json)?;
+        let mut body = zstd::Encoder::new(out, ZSTD_LEVEL)?;
+        body.include_checksum(true)?;
+        body.set_pledged_src_size(Some(body_len))?;
+        for count in [
+            counts.names,
+            counts.dirs,
+            counts.dir_bytes,
+            counts.rows,
+            counts.folders,
+            counts.order,
+        ] {
+            body.write_all(&count.to_le_bytes())?;
         }
-        w.block(names)?;
-        w.u64(rows.len() as u64)?;
-        let mut record = [0_u8; ROW_BYTES];
-        for row in rows {
-            let (offset, len) = row.name_range();
-            record[0..8].copy_from_slice(&row.size.to_le_bytes());
-            record[8..16].copy_from_slice(&row.modified.to_le_bytes());
-            record[16..20].copy_from_slice(&offset.to_le_bytes());
-            record[20..24].copy_from_slice(&row.dir.to_le_bytes());
-            record[24..26].copy_from_slice(&len.to_le_bytes());
-            record[26] = kind_byte(row.kind);
-            record[27..35].copy_from_slice(&row.created.to_le_bytes());
-            record[35..39].copy_from_slice(&row.items.to_le_bytes());
-            w.bytes(&record)?;
-        }
-        let sum = w.sum.0;
-        w.out.write_all(&sum.to_le_bytes())?;
-        let file = w.out.into_inner().map_err(|e| e.into_error())?;
+        let (parents, ends, dir_bytes) = sections.dirs.sections();
+        body.write_all(sections.names)?;
+        put_u32s(&mut body, parents)?;
+        put_u32s(&mut body, ends)?;
+        body.write_all(dir_bytes)?;
+        put_rows(&mut body, sections.rows)?;
+        put_u32s(&mut body, sections.folder_rows)?;
+        put_u32s(&mut body, sections.folder_items)?;
+        put_u32s(&mut body, sections.order)?;
+        let out = body.finish()?;
+        let checksum = out.sum.finish();
+        let mut out = out.inner;
+        out.write_all(&checksum.to_le_bytes())?;
+        let file = out.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
+        let bin_len = file.metadata()?.len();
         fs::rename(&temp, &target)?;
         File::open(dir)?.sync_all()?;
-        Ok(())
+        Ok(Stamp {
+            generation: snapshot.generation,
+            checksum,
+            bin_len,
+        })
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    match result {
+        Ok(stamp) => {
+            let _ = map::write(dir, &snapshot.entries.sections(), &stamp);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&temp);
+            Err(e)
+        }
     }
-    result
 }
 
 /// Loads the saved index. A missing file is an empty index; an unreadable or
 /// inconsistent one is an error so the caller can quarantine and rebuild it.
+/// The table maps `index.map` when that matches `index.bin`.
 pub fn load(dir: &Path) -> Result<Snapshot> {
+    load_with(dir, true)
+}
+
+/// `load`, optionally ignoring the mapped cache (and not rewriting it).
+pub fn load_with(dir: &Path, use_map: bool) -> Result<Snapshot> {
     let path = dir.join(INDEX);
-    let file = match File::open(&path) {
+    let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Snapshot::default()),
         Err(e) => return Err(e.into()),
     };
     let size = file.metadata()?.len();
-    let mut input = BufReader::with_capacity(1 << 20, file);
     let mut magic = [0_u8; 8];
-    input
-        .read_exact(&mut magic)
+    file.read_exact(&mut magic)
         .context("Index file is truncated")?;
     if OLD_MAGICS.contains(&&magic) {
         // A previous version's cache: start empty, the next save replaces it.
         return Ok(Snapshot::default());
     }
-    if &magic != MAGIC && &magic != MAGIC_03 {
+    if &magic == MAGIC_04 || &magic == MAGIC_03 {
+        let input = BufReader::with_capacity(1 << 20, file);
+        return legacy::load(input, magic, size);
+    }
+    if &magic != MAGIC {
         bail!("Unknown index format; it will be rebuilt");
     }
-    let row_bytes = if &magic == MAGIC {
-        ROW_BYTES
-    } else {
-        ROW_BYTES_03
-    };
-    let mut r = Reader {
-        input,
-        sum: Checksum(0),
-        remaining: size.saturating_sub(16),
-    };
-    let mut snapshot: Snapshot = serde_json::from_slice(&r.block()?)?;
-    let dir_count = r.u64()?;
-    if dir_count.saturating_mul(8) > r.remaining || dir_count >= u64::from(NO_DIR) {
-        bail!("Index file is inconsistent");
-    }
-    let mut dirs = Dirs::default();
-    for _ in 0..dir_count {
-        if !dirs.push(&r.block()?) {
-            bail!("Index file is inconsistent");
-        }
-    }
-    let names = r.block()?;
-    let row_count = r.u64()?;
-    if row_count.saturating_mul(row_bytes as u64) != r.remaining {
-        bail!("Index file is inconsistent");
-    }
-    let mut rows = Vec::with_capacity(row_count as usize);
-    let mut next_name = 0_u32;
-    // Read rows in large blocks; the checksum still covers each record.
-    let mut block = vec![0_u8; row_bytes * 65_536];
-    let mut left = row_count as usize;
-    while left > 0 {
-        let count = left.min(65_536);
-        let block = &mut block[..count * row_bytes];
-        r.input
-            .read_exact(block)
-            .context("Index file is truncated")?;
-        r.remaining -= block.len() as u64;
-        left -= count;
-        for record in block.chunks_exact(row_bytes) {
-            r.sum.update(record);
-            let field = |range: std::ops::Range<usize>| &record[range];
-            let size = u64::from_le_bytes(field(0..8).try_into().unwrap());
-            let modified = i64::from_le_bytes(field(8..16).try_into().unwrap());
-            let offset = u32::from_le_bytes(field(16..20).try_into().unwrap());
-            let dir = u32::from_le_bytes(field(20..24).try_into().unwrap());
-            let len = u16::from_le_bytes(field(24..26).try_into().unwrap());
-            let created = i64::from_le_bytes(field(27..35).try_into().unwrap());
-            let items = if row_bytes == ROW_BYTES {
-                u32::from_le_bytes(field(35..39).try_into().unwrap())
-            } else {
-                0
-            };
-            let kind = match record[26] {
-                0 => Kind::File,
-                1 => Kind::Folder,
-                2 => Kind::Link,
-                3 => Kind::Other,
-                _ => bail!("Index file is inconsistent"),
-            };
-            // Names are stored back to back in row order; searches rely on it.
-            if offset != next_name
-                || offset as usize + len as usize > names.len()
-                || (dir != NO_DIR && dir as usize >= dirs.len())
-            {
-                bail!("Index file is inconsistent");
-            }
-            next_name = offset + u32::from(len);
-            rows.push(Row::from_raw(
-                size, modified, created, offset, dir, items, len, kind,
-            ));
-        }
-    }
-    if next_name as usize != names.len() {
-        bail!("Index file is inconsistent");
-    }
-    let expected = r.sum.0;
-    let mut stored = [0_u8; 8];
-    r.input
-        .read_exact(&mut stored)
-        .context("Index file is truncated")?;
-    if u64::from_le_bytes(stored) != expected {
-        bail!("Index checksum mismatch; it will be rebuilt");
-    }
-    snapshot.entries = Table::from_parts(names, dirs, rows);
-    if row_bytes == ROW_BYTES_03 {
-        snapshot.entries.sum_folder_sizes();
+    let snapshot = load_current(dir, file, size, use_map)?;
+    {
+        // The change log (`delta.log`) is read here once it exists.
     }
     Ok(snapshot)
+}
+
+/// Reads `N` little-endian words from the sum-checked stream.
+fn words<const N: usize>(input: &mut impl Read) -> Result<[u64; N]> {
+    let mut bytes = [[0_u8; 8]; N];
+    for word in &mut bytes {
+        input.read_exact(word).context("Index file is truncated")?;
+    }
+    Ok(bytes.map(u64::from_le_bytes))
+}
+
+/// The FMNIDX05 layout, after its magic: generation, body length and header
+/// length, the header (JSON), the zstd frame and the checksum.
+fn load_current(dir: &Path, file: File, size: u64, use_map: bool) -> Result<Snapshot> {
+    use std::os::unix::fs::FileExt;
+    const FIXED: u64 = 8 + 3 * 8;
+    if size < FIXED + 8 {
+        bail!("Index file is truncated");
+    }
+    let mut trailer = [0_u8; 8];
+    file.read_exact_at(&mut trailer, size - 8)
+        .context("Index file is truncated")?;
+    let stored = u64::from_le_bytes(trailer);
+    let mut input = SumRead {
+        inner: BufReader::with_capacity(1 << 16, &file),
+        sum: StreamSum::new(),
+    };
+    let [generation, body_len, json_len] = words(&mut input)?;
+    if json_len > size - FIXED - 8 {
+        bail!("Index file is inconsistent");
+    }
+    let mut json = vec![0_u8; json_len as usize];
+    input
+        .read_exact(&mut json)
+        .context("Index file is truncated")?;
+    let mut snapshot: Snapshot = serde_json::from_slice(&json)?;
+    if snapshot.generation != generation {
+        bail!("Index file is inconsistent");
+    }
+    let stamp = Stamp {
+        generation,
+        checksum: stored,
+        bin_len: size,
+    };
+    if use_map && let Some(table) = map::open(dir, &stamp) {
+        snapshot.entries = table.into();
+        return Ok(snapshot);
+    }
+    let compressed = size - FIXED - json_len - 8;
+    let mut frame = zstd::Decoder::with_buffer(BufReader::with_capacity(
+        1 << 20,
+        (&mut input).take(compressed),
+    ))?;
+    snapshot.entries = read_body(&mut frame, body_len, compressed)?.into();
+    // The frame must end here (reading its end checks zstd's own checksum),
+    // and nothing may follow it before ours.
+    if frame.read(&mut [0_u8])? != 0 {
+        bail!("Index file is inconsistent");
+    }
+    let mut rest = Vec::new();
+    frame.finish().read_to_end(&mut rest)?;
+    if !rest.is_empty() || input.sum.finish() != stored {
+        bail!("Index checksum mismatch; it will be rebuilt");
+    }
+    if use_map && stamp_is_current(dir, &stamp) {
+        let _ = map::write(dir, &snapshot.entries.sections(), &stamp);
+    }
+    Ok(snapshot)
+}
+
+/// Whether `index.bin` is still the file `stamp` describes. Checked before
+/// rewriting the cache, so a reader that was slow does not replace a newer
+/// process's cache with an older one.
+fn stamp_is_current(dir: &Path, stamp: &Stamp) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Ok(file) = File::open(dir.join(INDEX)) else {
+        return false;
+    };
+    let mut trailer = [0_u8; 8];
+    file.metadata().is_ok_and(|m| m.len() == stamp.bin_len)
+        && file
+            .read_exact_at(&mut trailer, stamp.bin_len.saturating_sub(8))
+            .is_ok()
+        && u64::from_le_bytes(trailer) == stamp.checksum
+}
+
+/// Reads the sections of the decompressed body, `body_len` bytes long, into
+/// a checked table. `compressed` bounds how much memory is reserved before
+/// the data proves a count right.
+fn read_body(input: &mut impl Read, body_len: u64, compressed: u64) -> Result<Table> {
+    let mut input = input.take(body_len);
+    let [names, dirs, dir_bytes, rows, folders, order] = words(&mut input)?;
+    let counts = Counts {
+        names,
+        dirs,
+        dir_bytes,
+        rows,
+        folders,
+        order,
+    };
+    if counts.body_len() != Some(body_len) || dirs >= u64::from(NO_DIR) {
+        bail!("Index file is inconsistent");
+    }
+    // Real data compresses about 5 to 1; allow far more before trusting a count.
+    let reserve = usize::try_from(compressed.saturating_mul(16)).unwrap_or(usize::MAX);
+    let names = take_bytes(&mut input, names, reserve)?;
+    let parents = take_u32s(&mut input, dirs, reserve)?;
+    let ends = take_u32s(&mut input, dirs, reserve)?;
+    let dir_bytes = take_bytes(&mut input, dir_bytes, reserve)?;
+    let rows = take_rows(&mut input, rows, reserve)?;
+    let folder_rows = take_u32s(&mut input, folders, reserve)?;
+    let folder_items = take_u32s(&mut input, folders, reserve)?;
+    let order = take_u32s(&mut input, order, reserve)?;
+    let inconsistent = || anyhow::anyhow!("Index file is inconsistent");
+    let dirs = Dirs::from_columns(parents.into(), ends.into(), dir_bytes.into())
+        .ok_or_else(inconsistent)?;
+    Table::from_sections(StoredParts {
+        names: names.into(),
+        dirs,
+        rows: rows.into(),
+        folder_rows: folder_rows.into(),
+        folder_items: folder_items.into(),
+        order: Some(order.into()),
+    })
+    .ok_or_else(inconsistent)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::Entry;
+    use crate::{
+        index::{Entry, Kind},
+        query::{SearchRequest, Sort, search},
+    };
+
     #[test]
     fn migrates_the_old_folders_once() {
         let temp = tempfile::tempdir().unwrap();
@@ -428,68 +576,306 @@ mod tests {
         migrate_old_name(&cache, &config).unwrap();
         assert_eq!(fs::read(&new_index).unwrap(), b"index");
     }
-    /// Writes `snapshot` in the 0.8 layout (FMNIDX03: no item counts).
-    fn save_03(dir: &Path, snapshot: &Snapshot) {
-        let mut out = Vec::new();
-        let mut w = Writer {
-            out: &mut out,
-            sum: Checksum(0),
+
+    /// Folders with items, nested and non-ASCII names, a root of several
+    /// components, a huge size, dates at the edges of the 32-bit range.
+    fn sample(generation: u64) -> Snapshot {
+        let entry = |path: &str, kind, size, modified, created| {
+            Entry::new(path.as_bytes().to_vec(), kind, size, modified).created(created)
         };
-        w.out.write_all(MAGIC_03).unwrap();
-        w.block(&serde_json::to_vec(&snapshot.header()).unwrap())
-            .unwrap();
-        let (names, dirs, rows) = snapshot.entries.parts();
-        w.u64(dirs.len() as u64).unwrap();
-        for dir in dirs.iter() {
-            w.block(dir).unwrap();
-        }
-        w.block(names).unwrap();
-        w.u64(rows.len() as u64).unwrap();
-        for row in rows {
-            let (offset, len) = row.name_range();
-            let mut record = [0_u8; ROW_BYTES_03];
-            record[0..8].copy_from_slice(&row.size.to_le_bytes());
-            record[8..16].copy_from_slice(&row.modified.to_le_bytes());
-            record[16..20].copy_from_slice(&offset.to_le_bytes());
-            record[20..24].copy_from_slice(&row.dir.to_le_bytes());
-            record[24..26].copy_from_slice(&len.to_le_bytes());
-            record[26] = kind_byte(row.kind);
-            record[27..35].copy_from_slice(&row.created.to_le_bytes());
-            w.bytes(&record).unwrap();
-        }
-        let sum = w.sum.0;
-        out.extend_from_slice(&sum.to_le_bytes());
-        fs::write(dir.join(INDEX), out).unwrap();
-    }
-    #[test]
-    fn indexes_from_version_0_8_load_with_item_counts() {
-        let temp = tempfile::tempdir().unwrap();
-        let entry = |path: &str, kind, size| Entry::new(path.as_bytes().to_vec(), kind, size, 5);
-        let snapshot = Snapshot {
-            roots: vec![b"/d".to_vec()],
+        let none = crate::table::NO_DATE;
+        Snapshot {
+            roots: vec![b"/d".to_vec(), b"/home/user/docs".to_vec()],
             entries: Table::from_entries(vec![
-                entry("/d", Kind::Folder, 0),
-                entry("/d/a.txt", Kind::File, 10),
-                entry("/d/sub", Kind::Folder, 0),
-                entry("/d/sub/b.txt", Kind::File, 20),
+                entry("/d", Kind::Folder, 0, 5, none),
+                entry("/d/a.txt", Kind::File, 10, 1_700_000_000, 1_600_000_000),
+                entry("/d/sub", Kind::Folder, 0, 5, none),
+                entry("/d/sub/b.txt", Kind::File, 20, 5, none),
+                entry(
+                    "/d/sub/École 10.md",
+                    Kind::File,
+                    1 << 40,
+                    4_000_000_000,
+                    none,
+                ),
+                entry("/d/sub/ecole 9.md", Kind::File, 3, -50, 7),
+                entry("/d/sub/deep", Kind::Folder, 0, 5, none),
+                entry("/d/empty", Kind::Folder, 0, 5, none),
+                entry("/d/link", Kind::Link, 4, 5, none),
+                entry("/home/user/docs", Kind::Folder, 0, 9, none),
+                entry("/home/user/docs/Readme", Kind::File, 100, 9, none),
+                entry("/home/user/docs/readme.md", Kind::File, 100, 9, none),
             ]),
-            generation: 3,
+            generation,
+            scanned_at: 11,
+            error_count: 2,
+            errors: vec!["boom".into()],
             ..Snapshot::default()
-        };
-        save_03(temp.path(), &snapshot);
-        let old = load(temp.path()).unwrap();
-        assert_eq!(old.entries.entries(), snapshot.entries.entries());
-        assert_eq!(old.entries.row(0).items, 3);
-        assert_eq!(old.entries.row(0).size, 30);
-        save(temp.path(), &old).unwrap();
+        }
+    }
+
+    /// Everything observable about a table, to compare two loads.
+    fn describe(table: &Table) -> Vec<String> {
+        let mut out = vec![format!("{}", table.len())];
+        for i in 0..table.len() {
+            out.push(format!(
+                "{} {:?} {:?} {:?} {:?}",
+                String::from_utf8_lossy(&table.path(i)),
+                table.row(i),
+                table.items(i),
+                table.dir_path(i),
+                table.is_empty_folder(i),
+            ));
+        }
+        out.push(format!("{:?}", table.name_order()));
+        table
+            .dirs()
+            .for_each_path(|i, p| out.push(format!("dir {i} {}", String::from_utf8_lossy(p))));
+        out.push(format!("{:?}", table.dir_rows()));
+        out
+    }
+
+    fn results(snapshot: &Snapshot) -> Vec<Vec<Vec<u8>>> {
+        [
+            "",
+            "md",
+            "path:docs",
+            "parent:/d/sub",
+            "child:b.txt",
+            "empty:",
+            "folder:",
+        ]
+        .iter()
+        .flat_map(|query| [Sort::Name, Sort::Path, Sort::Items, Sort::Modified].map(|s| (query, s)))
+        .map(|(query, sort)| {
+            let request = SearchRequest {
+                query: (*query).into(),
+                sort,
+                limit: 100,
+                ..Default::default()
+            };
+            let response = search(snapshot, &request, None).unwrap();
+            response.entries.iter().map(|e| e.path.to_vec()).collect()
+        })
+        .collect()
+    }
+
+    fn magic_of(dir: &Path, name: &str) -> [u8; 8] {
         let mut magic = [0; 8];
-        File::open(temp.path().join(INDEX))
+        File::open(dir.join(name))
             .unwrap()
             .read_exact(&mut magic)
             .unwrap();
-        assert_eq!(&magic, MAGIC);
-        let new = load(temp.path()).unwrap();
-        assert_eq!(new.entries.entries(), snapshot.entries.entries());
-        assert_eq!(new.generation, 3);
+        magic
+    }
+
+    #[test]
+    fn current_layout_round_trips_with_the_name_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = sample(7);
+        save(temp.path(), &snapshot).unwrap();
+        assert_eq!(&magic_of(temp.path(), INDEX), MAGIC);
+        assert_eq!(&magic_of(temp.path(), map::MAP), b"AMSMAP01");
+        let loaded = load_with(temp.path(), false).unwrap();
+        assert!(!loaded.entries.is_mapped());
+        assert!(
+            loaded.entries.name_order_if_built().is_some(),
+            "the order is read, not rebuilt"
+        );
+        assert_eq!(describe(&loaded.entries), describe(&snapshot.entries));
+        assert_eq!(
+            (loaded.generation, loaded.scanned_at, loaded.error_count),
+            (7, 11, 2)
+        );
+        assert_eq!(loaded.roots, snapshot.roots);
+        assert_eq!(loaded.errors, snapshot.errors);
+        assert!(loaded.saved_at > 0);
+        // Sizes keep 64 bits, dates are clamped to 32 (see `pack_date`).
+        let big = (0..loaded.entries.len())
+            .map(|i| loaded.entries.row(i))
+            .find(|r| r.size == 1 << 40)
+            .unwrap();
+        assert_eq!(big.modified, 4_000_000_000);
+        assert!(
+            (0..loaded.entries.len()).any(|i| loaded.entries.row(i).modified == 0),
+            "a date before 1970 is stored as 1970"
+        );
+    }
+
+    #[test]
+    fn earlier_layouts_still_load_and_are_replaced_on_save() {
+        for magic in [MAGIC_04, MAGIC_03] {
+            let temp = tempfile::tempdir().unwrap();
+            let snapshot = sample(3);
+            legacy::write::save(temp.path(), &snapshot, magic);
+            assert_eq!(&magic_of(temp.path(), INDEX), magic);
+            let old = load(temp.path()).unwrap();
+            assert!(!old.entries.is_mapped());
+            // Without the stored order it is built on the first search.
+            assert_eq!(describe(&old.entries), describe(&snapshot.entries));
+            assert_eq!(old.entries.items(0), 8, "item counts, stored or computed");
+            assert_eq!(results(&old), results(&snapshot));
+            assert!(
+                !temp.path().join(map::MAP).exists(),
+                "only a save writes it"
+            );
+            save(temp.path(), &old).unwrap();
+            assert_eq!(&magic_of(temp.path(), INDEX), MAGIC);
+            let new = load(temp.path()).unwrap();
+            assert!(new.entries.is_mapped());
+            assert_eq!(describe(&new.entries), describe(&snapshot.entries));
+            assert_eq!(new.generation, 3);
+        }
+    }
+
+    #[test]
+    fn a_mapped_load_equals_an_owned_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = sample(4);
+        save(temp.path(), &snapshot).unwrap();
+        let owned = load_with(temp.path(), false).unwrap();
+        let mapped = load_with(temp.path(), true).unwrap();
+        assert!(mapped.entries.is_mapped() && !owned.entries.is_mapped());
+        assert_eq!(
+            mapped.entries.heap_bytes(),
+            0,
+            "nothing is copied to the heap"
+        );
+        assert_eq!(describe(&mapped.entries), describe(&owned.entries));
+        assert_eq!(describe(&mapped.entries), describe(&snapshot.entries));
+        assert_eq!(results(&mapped), results(&owned));
+        assert_eq!(results(&mapped), results(&snapshot));
+        assert_eq!(mapped.generation, owned.generation);
+        assert_eq!(mapped.roots, owned.roots);
+        // A mapped table can be saved again and used to build new ones.
+        let temp2 = tempfile::tempdir().unwrap();
+        save(temp2.path(), &mapped).unwrap();
+        let again = load_with(temp2.path(), true).unwrap();
+        assert_eq!(describe(&again.entries), describe(&snapshot.entries));
+        let mut builder = crate::table::Builder::default();
+        builder.copy_range(&mapped.entries, 0, mapped.entries.len());
+        let copy = builder.finish();
+        assert!(!copy.is_mapped());
+        assert_eq!(copy.entries(), snapshot.entries.entries());
+    }
+
+    #[test]
+    fn a_missing_stale_or_damaged_cache_falls_back_and_is_rewritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let cache = dir.join(map::MAP);
+        save(dir, &sample(1)).unwrap();
+        let first = fs::read(&cache).unwrap();
+        let expect = describe(&sample(1).entries);
+        let check = |expect_mapped: bool| {
+            let loaded = load(dir).unwrap();
+            assert_eq!(loaded.entries.is_mapped(), expect_mapped);
+            assert_eq!(describe(&loaded.entries), expect);
+        };
+        check(true);
+        // Missing: read from index.bin, then the cache is back.
+        fs::remove_file(&cache).unwrap();
+        check(false);
+        check(true);
+        // Damaged: truncated, wrong magic, wrong byte order, longer than it says.
+        let damages: [fn(&mut Vec<u8>); 5] = [
+            |b: &mut Vec<u8>| b.truncate(b.len() - 8),
+            |b: &mut Vec<u8>| b[0] = b'X',
+            |b: &mut Vec<u8>| b[8] ^= 0xff,
+            |b: &mut Vec<u8>| b.extend_from_slice(&[0; 8]),
+            |b: &mut Vec<u8>| b[40] ^= 1,
+        ];
+        for damage in damages {
+            let mut bytes = first.clone();
+            damage(&mut bytes);
+            fs::write(&cache, bytes).unwrap();
+            check(false);
+            check(true);
+        }
+        // Content that no longer fits together is refused too.
+        let mut bytes = first.clone();
+        let order_at = bytes.len() - 8 * 3;
+        bytes[order_at] = 0xff;
+        fs::write(&cache, bytes).unwrap();
+        let loaded = load(dir).unwrap();
+        assert_eq!(describe(&loaded.entries), expect);
+        // Stale: the cache of another save never matches this index.bin.
+        save(dir, &sample(2)).unwrap();
+        fs::write(&cache, &first).unwrap();
+        let loaded = load(dir).unwrap();
+        assert!(!loaded.entries.is_mapped());
+        assert_eq!(loaded.generation, 2);
+        assert!(
+            load(dir).unwrap().entries.is_mapped(),
+            "rewritten for this save"
+        );
+        // index.bin gone: an empty index, whatever cache is left over.
+        fs::remove_file(dir.join(INDEX)).unwrap();
+        assert_eq!(load(dir).unwrap().entries.len(), 0);
+    }
+
+    #[test]
+    fn damaged_index_files_are_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        save(dir, &sample(1)).unwrap();
+        let good = fs::read(dir.join(INDEX)).unwrap();
+        let write = |bytes: &[u8]| {
+            fs::write(dir.join(INDEX), bytes).unwrap();
+            load_with(dir, false)
+        };
+        assert!(write(&good).is_ok());
+        for cut in [3, 12, 40, good.len() / 2, good.len() - 9, good.len() - 1] {
+            assert!(write(&good[..cut]).is_err(), "truncated to {cut}");
+        }
+        // Flipping any byte after the magic is caught by the frame checks,
+        // the lengths or the checksum.
+        for at in (8..good.len()).step_by(7) {
+            let mut bytes = good.clone();
+            bytes[at] ^= 0x40;
+            assert!(write(&bytes).is_err(), "byte {at}");
+        }
+        let mut bytes = good.clone();
+        bytes[..8].copy_from_slice(b"FMNIDX99");
+        assert!(write(&bytes).is_err());
+        // A header that promises a huge body fails on the missing data.
+        let mut bytes = good.clone();
+        bytes[16..24].copy_from_slice(&(1_u64 << 50).to_le_bytes());
+        assert!(write(&bytes).is_err());
+        // Stuff after the frame is refused.
+        let mut bytes = good.clone();
+        bytes.splice(good.len() - 8..good.len() - 8, [1, 2, 3]);
+        assert!(write(&bytes).is_err());
+        // Older layouts keep their own checks.
+        legacy::write::save(dir, &sample(1), MAGIC_04);
+        let mut bytes = fs::read(dir.join(INDEX)).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        assert!(write(&bytes).is_err());
+        // The old-name caches are rebuilt, not errors.
+        assert_eq!(write(b"FMNIDX02").unwrap().entries.len(), 0);
+    }
+
+    #[test]
+    fn sections_that_contradict_each_other_are_refused() {
+        use crate::table::StoredParts;
+        let table = sample(1).entries;
+        let sections = table.sections();
+        let parts = |order: Vec<u32>| StoredParts {
+            names: sections.names.to_vec().into(),
+            dirs: table.dirs().clone(),
+            rows: sections.rows.to_vec().into(),
+            folder_rows: sections.folder_rows.to_vec().into(),
+            folder_items: sections.folder_items.to_vec().into(),
+            order: Some(order.into()),
+        };
+        assert!(Table::from_sections(parts(sections.order.to_vec())).is_some());
+        let mut repeated = sections.order.to_vec();
+        repeated[0] = repeated[1];
+        assert!(Table::from_sections(parts(repeated)).is_none());
+        let mut out_of_range = sections.order.to_vec();
+        out_of_range[0] = u32::MAX;
+        assert!(Table::from_sections(parts(out_of_range)).is_none());
+        assert!(Table::from_sections(parts(vec![0])).is_none());
     }
 }

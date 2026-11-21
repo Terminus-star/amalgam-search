@@ -1,7 +1,7 @@
 use crate::{
     fold::fold,
     index::{Entry, Kind, Snapshot},
-    table::{NO_DATE, NO_DIR, Table},
+    table::{DirCursor, NO_DATE, NO_DIR, Table},
 };
 use anyhow::{Context, Result, bail};
 use regex::bytes::{Regex, RegexBuilder};
@@ -1120,6 +1120,7 @@ struct RowView<'a> {
     table: &'a Table,
     index: usize,
     scratch: &'a mut Vec<u8>,
+    cursor: &'a mut DirCursor,
     built: bool,
 }
 impl View for RowView<'_> {
@@ -1140,13 +1141,14 @@ impl View for RowView<'_> {
     }
     fn path(&mut self) -> &[u8] {
         if !self.built {
-            self.table.write_path(self.index, self.scratch);
+            self.table
+                .write_path_with(self.cursor, self.index, self.scratch);
             self.built = true;
         }
         self.scratch
     }
     fn parent_path(&mut self) -> Option<Vec<u8>> {
-        self.table.dir_path(self.index).map(|d| d.to_vec())
+        self.table.dir_path(self.index)
     }
     fn row(&self) -> Option<usize> {
         Some(self.index)
@@ -1161,8 +1163,9 @@ impl View for RowView<'_> {
         whole: bool,
         dir_hits: &[bool],
     ) -> bool {
-        let dir = self.table.row(self.index).dir;
-        let Some(dir_path) = self.table.dir_path(self.index) else {
+        let (_, _, rows) = self.table.parts();
+        let dir = rows[self.index].dir;
+        let Some(dir_path) = self.table.dir_path_with(self.cursor, self.index) else {
             return contains(self.table.name(self.index), needle, case, whole);
         };
         if !whole && dir_hits.get(dir as usize) == Some(&true) {
@@ -1198,14 +1201,16 @@ impl Expr {
                 dir_hits,
                 ..
             } => {
-                *dir_hits = table
+                let mut hits = vec![false; table.dirs().len()];
+                table
                     .dirs()
-                    .iter()
-                    .map(|d| contains(d, needle, *case, false))
-                    .collect();
+                    .for_each_path(|i, d| hits[i] = contains(d, needle, *case, false));
+                *dir_hits = hits;
             }
             Self::Parent { path, dirs } => {
-                *dirs = table.dirs().iter().map(|d| d == path.as_slice()).collect();
+                let mut hits = vec![false; table.dirs().len()];
+                table.dirs().find(path, |i| hits[i] = true);
+                *dirs = hits;
             }
             Self::Child { needle, rows } => {
                 let dir_rows = table.dir_rows();
@@ -1659,11 +1664,13 @@ impl Expr {
                 if *whole || needle.raw.contains(&b'/') {
                     // The match may cross the folder/name separator.
                     let mut scratch = Vec::new();
+                    let mut cursor = DirCursor::default();
                     per_row(&mut |index| {
                         RowView {
                             table,
                             index,
                             scratch: &mut scratch,
+                            cursor: &mut cursor,
                             built: false,
                         }
                         .path_contains(needle, *case, *whole, dir_hits)
@@ -1683,8 +1690,9 @@ impl Expr {
             Self::Text { regex, path: false } => per_row(&mut |i| regex.is_match(table.name(i)))?,
             Self::Text { regex, path: true } => {
                 let mut scratch = Vec::new();
+                let mut cursor = DirCursor::default();
                 per_row(&mut |i| {
-                    table.write_path(i, &mut scratch);
+                    table.write_path_with(&mut cursor, i, &mut scratch);
                     regex.is_match(&scratch)
                 })?
             }
@@ -1998,12 +2006,15 @@ pub fn search(
                     Some(bits) => bits.ones_iter().map(|i| i as u32).collect(),
                     None => (0..table.len() as u32).collect(),
                 };
+                // Item counts live in a side table; a dense copy keeps each
+                // comparison a plain lookup.
+                let items = matches!(request.sort, Sort::Items).then(|| table.item_counts());
                 let key = |i: &u32| {
                     let row = table.row(*i as usize);
                     match request.sort {
                         Sort::Size => row.size as i128,
                         Sort::Created => row.created as i128,
-                        Sort::Items => i128::from(row.items),
+                        Sort::Items => items.as_ref().map_or(0, |c| i128::from(c[*i as usize])),
                         _ => row.modified as i128,
                     }
                 };
