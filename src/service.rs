@@ -281,13 +281,33 @@ fn listener(dir: &Path) -> Result<UnixListener> {
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }
-pub fn serve(runtime: &Runtime, dir: &Path) -> Result<()> {
+/// How long after the last request the memory it freed is given back to the
+/// system (`malloc_trim`), once per burst of use.
+const TRIM_AFTER: Duration = Duration::from_secs(3);
+/// Serves the socket until the runtime stops: on `ams stop`, a stop signal
+/// (see `signals`) or, with `exit_when_idle`, once nothing has asked anything
+/// for that long and no scan is running.
+pub fn serve(runtime: &Runtime, dir: &Path, exit_when_idle: Option<Duration>) -> Result<()> {
     let server = Server::start(runtime.handle.clone(), dir)?;
     while !runtime.handle.stopped() {
-        let revision = runtime.handle.status().revision;
-        runtime
-            .handle
-            .wait_for_change(revision, Duration::from_secs(55));
+        let status = runtime.handle.status();
+        let idle = server.idle_for();
+        if let (Some(limit), Some(idle)) = (exit_when_idle, idle)
+            && idle >= limit
+            && !status.scanning
+        {
+            // A normal stop: saves pending updates, removes the socket.
+            runtime.handle.shutdown();
+            break;
+        }
+        // Wake up in time to notice the idle limit.
+        let wait = match (exit_when_idle, idle) {
+            (Some(limit), Some(idle)) => limit.saturating_sub(idle).max(Duration::from_secs(1)),
+            (Some(_), None) => Duration::from_secs(1),
+            (None, _) => Duration::from_secs(55),
+        }
+        .min(Duration::from_secs(55));
+        runtime.handle.wait_for_change(status.revision, wait);
     }
     drop(server);
     Ok(())
@@ -307,14 +327,60 @@ pub struct Server {
     stop: Arc<AtomicBool>,
     handle: Handle,
     join: Option<thread::JoinHandle<()>>,
+    activity: Arc<Activity>,
+    /// Gives back freed memory after each burst of requests.
+    trimmer: Option<thread::JoinHandle<()>>,
+}
+/// When the server was last asked anything, for `ams daemon --exit-when-idle`.
+/// A request still being answered counts as use: a window waiting for
+/// changes (`watch`, up to 55 s) keeps the server in use while it is open.
+struct Activity {
+    busy: std::sync::atomic::AtomicUsize,
+    last: Mutex<std::time::Instant>,
+    /// Signalled when a request has been answered (and on stop), for
+    /// `trim_when_quiet`.
+    ended: std::sync::Condvar,
+}
+impl Activity {
+    fn touch(&self) {
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::time::Instant::now();
+    }
 }
 impl Server {
+    /// How long nothing has been asked and nothing is being answered;
+    /// None while a request is in progress.
+    pub fn idle_for(&self) -> Option<Duration> {
+        if self.activity.busy.load(Ordering::Relaxed) > 0 {
+            return None;
+        }
+        let last = *self
+            .activity
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(last.elapsed())
+    }
     pub fn start(handle: Handle, dir: &Path) -> Result<Self> {
         let listener = listener(dir)?;
         let socket = crate::store::socket_path(dir, "search.sock");
         let stop = Arc::new(AtomicBool::new(false));
         let ending = stop.clone();
         let server_handle = handle.clone();
+        let activity = Arc::new(Activity {
+            busy: Default::default(),
+            last: Mutex::new(std::time::Instant::now()),
+            ended: std::sync::Condvar::new(),
+        });
+        let trimmer = {
+            let (activity, stop) = (activity.clone(), stop.clone());
+            thread::Builder::new()
+                .name("ams-trim".into())
+                .spawn(move || trim_when_quiet(&activity, &stop))?
+        };
+        let used = activity.clone();
         let join = thread::spawn(move || {
             let (tx, rx) = mpsc::sync_channel::<UnixStream>(16);
             let rx = Arc::new(Mutex::new(rx));
@@ -324,11 +390,17 @@ impl Server {
                 let rx = rx.clone();
                 let handle = server_handle.clone();
                 let sessions = sessions.clone();
+                let used = used.clone();
                 workers.push(thread::spawn(move || {
                     loop {
                         let stream = rx.lock().unwrap().recv();
                         match stream {
-                            Ok(stream) => handle_client(stream, &handle, &sessions),
+                            Ok(stream) => {
+                                handle_client(stream, &handle, &sessions);
+                                used.touch();
+                                used.busy.fetch_sub(1, Ordering::Relaxed);
+                                used.ended.notify_all();
+                            }
                             Err(_) => break,
                         }
                     }
@@ -339,7 +411,13 @@ impl Server {
                     break;
                 }
                 if let Ok(stream) = stream {
-                    let _ = tx.try_send(stream);
+                    // Counted before queueing, so a request waiting for a
+                    // free worker is in use too.
+                    used.busy.fetch_add(1, Ordering::Relaxed);
+                    used.touch();
+                    if tx.try_send(stream).is_err() {
+                        used.busy.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
             }
             drop(tx);
@@ -352,12 +430,73 @@ impl Server {
             stop,
             handle,
             join: Some(join),
+            activity,
+            trimmer: Some(trimmer),
         })
+    }
+}
+/// The trimmer thread: once per burst of requests, when nothing has been
+/// asked for `TRIM_AFTER`, gives the memory the requests freed back to the
+/// system. It sleeps on `Activity::ended` while nothing happens (no
+/// periodic wake-ups) and returns once `stop` is set.
+///
+/// Requests still running (a window's 55 s `watch`) do not hold it back:
+/// they allocate next to nothing, and a window keeps one running all the
+/// time.
+fn trim_when_quiet(activity: &Activity, stop: &AtomicBool) {
+    let lock = || {
+        activity
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let mut last = lock();
+    let mut trimmed = *last;
+    loop {
+        // Until a request after the last trim has been answered.
+        while *last == trimmed && !stop.load(Ordering::Relaxed) {
+            last = activity
+                .ended
+                .wait(last)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        // Then until nothing has been asked for TRIM_AFTER.
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let quiet = last.elapsed();
+            if quiet >= TRIM_AFTER {
+                break;
+            }
+            last = activity
+                .ended
+                .wait_timeout(last, TRIM_AFTER - quiet)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        trimmed = *last;
+        drop(last);
+        crate::runtime::release_memory();
+        last = lock();
     }
 }
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        {
+            // Under the lock, so the trimmer cannot miss it between its
+            // check of `stop` and its wait.
+            let _last = self
+                .activity
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.activity.ended.notify_all();
+        }
+        if let Some(trimmer) = self.trimmer.take() {
+            let _ = trimmer.join();
+        }
         self.handle.pulse();
         let _ = UnixStream::connect(&self.socket);
         if let Some(join) = self.join.take() {

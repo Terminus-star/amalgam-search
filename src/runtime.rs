@@ -352,9 +352,10 @@ impl EventPolicy {
                 })
     }
 }
-/// glibc keeps freed heap memory for reuse; after replacing a large index,
-/// return it to the system so idle memory reflects what is actually in use.
-fn release_memory() {
+/// glibc keeps freed heap memory for reuse; after replacing a large index
+/// (and, from the socket server, after a burst of searches), return it to
+/// the system so idle memory reflects what is actually in use.
+pub(crate) fn release_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only releases unused heap pages.
     unsafe {

@@ -2779,6 +2779,8 @@ impl App {
         self.integration.configure(&desktop);
         self.integration.set_paused(status.paused);
         self.sync_saved_searches(&settings);
+        // True after taking over from a service that went away.
+        self.window_state.lock().unwrap().owns_index = self._session.owns_index();
         let saved = (settings.ui.search_mode, settings.ui.recent_first);
         if self.ranking_pending == 0 && saved != (self.search_mode, self.recent_first) {
             self.set_ranking(saved.0, saved.1, false);

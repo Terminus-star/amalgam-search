@@ -29,10 +29,13 @@ pub mod service;
 #[cfg(feature = "gui")]
 pub mod settings_ui;
 pub mod shortcuts;
+pub mod signals;
 pub mod store;
 pub mod table;
 #[cfg(feature = "gui")]
 pub mod thumbnails;
+#[cfg(feature = "tui")]
+pub mod tui;
 #[cfg(feature = "gui")]
 pub mod ui;
 pub mod watch;

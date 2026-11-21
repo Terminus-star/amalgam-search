@@ -62,12 +62,17 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1024))]
         threads: Option<u64>,
     },
-    /// Maintain a live index and serve a local Unix socket
+    /// Maintain a live index and serve a local Unix socket (runs in the
+    /// foreground; SIGTERM, SIGINT or SIGHUP stop it cleanly)
     Daemon {
         #[arg(long)]
         root: Vec<PathBuf>,
         #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
         rescan_seconds: Option<u64>,
+        /// Stop (saving first) after this many seconds with no requests;
+        /// a connected window keeps it running
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        exit_when_idle: Option<u64>,
     },
     /// Show saved-index or daemon status
     Status {
@@ -89,7 +94,7 @@ enum Command {
         #[arg(long)]
         live: bool,
     },
-    /// Open the native desktop interface (default command)
+    /// Open the desktop window (what the application launcher runs)
     Gui {
         #[arg(long)]
         root: Vec<PathBuf>,
@@ -98,6 +103,9 @@ enum Command {
         #[arg(long)]
         search: Option<String>,
     },
+    /// Search in the terminal (default command): type to search, Enter
+    /// opens; ^F switches Exact/Fuzzy/Both, ^R "Recent first", F1 help
+    Tui,
     /// Show the existing window, or start it
     Show {
         query: Option<String>,
@@ -150,11 +158,9 @@ fn run() -> Result<()> {
         eprintln!("Could not copy the index and settings from the previous name: {e:#}");
     }
     let dir = store::prepare(&args.data_dir.unwrap_or_else(store::default_dir))?;
-    match args.command.unwrap_or(Command::Gui {
-        root: Vec::new(),
-        hidden: false,
-        search: None,
-    }) {
+    // Plain `ams` is the terminal interface; the window is `ams gui`, which
+    // the launcher entry, autostart and file-manager menus run.
+    match args.command.unwrap_or(Command::Tui) {
         Command::Index { root } => {
             let (preferences, settings) = config::open_for_roots(&root, &dir)?;
             let _lock = store::writer_lock(&dir)?;
@@ -295,7 +301,11 @@ fn run() -> Result<()> {
         Command::Daemon {
             root,
             rescan_seconds,
+            exit_when_idle,
         } => {
+            // Before the runtime starts its threads, so they inherit the
+            // blocked signals and one thread alone receives them.
+            let signals = amalgam_search::signals::block();
             let (preferences, mut settings) = config::open_for_roots(&root, &dir)?;
             if let Some(seconds) = rescan_seconds {
                 for root in &mut settings.index.roots {
@@ -303,7 +313,15 @@ fn run() -> Result<()> {
                 }
             }
             let runtime = Runtime::configured(settings, dir.clone(), preferences)?;
-            service::serve(&runtime, &dir)?;
+            let handle = runtime.handle.clone();
+            // A stop signal is an `ams stop`: the runtime saves pending
+            // updates and the socket is removed before exiting.
+            signals.on_signal(move || handle.shutdown());
+            service::serve(
+                &runtime,
+                &dir,
+                exit_when_idle.map(std::time::Duration::from_secs),
+            )?;
         }
         Command::Status { live } => {
             if live {
@@ -500,6 +518,12 @@ fn run() -> Result<()> {
                 let _ = command;
                 bail!("Built without GUI support");
             }
+        }
+        Command::Tui => {
+            #[cfg(feature = "tui")]
+            amalgam_search::tui::run(&dir)?;
+            #[cfg(not(feature = "tui"))]
+            bail!("Built without the terminal interface; rebuild with the tui feature");
         }
         Command::Gui {
             root,
