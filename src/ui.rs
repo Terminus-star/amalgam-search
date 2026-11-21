@@ -489,6 +489,10 @@ pub fn run_with_options(roots: Vec<PathBuf>, dir: PathBuf, launch: LaunchOptions
     else {
         return Ok(());
     };
+    // GTK 3 names the window after the program (Wayland app ID, X11 WM_CLASS),
+    // and the desktop matches that name to a .desktop file for the icon. The
+    // binary is `ams`, so without this the window shows a generic icon.
+    glib::set_prgname(Some("io.github.terminus_star.Amalgam"));
     gtk::init().map_err(|e| anyhow::anyhow!("Cannot open the desktop display: {e}"))?;
     glib::set_application_name("Amalgam Search");
     let application = gtk::Application::new(
