@@ -18,6 +18,7 @@ pub mod journal;
 pub mod mime;
 pub mod mounts;
 pub mod query;
+pub mod recent;
 pub mod rename;
 #[cfg(feature = "gui")]
 pub mod rename_ui;

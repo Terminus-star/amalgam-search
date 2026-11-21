@@ -7,7 +7,7 @@ use crate::{
     file_ops,
     history::History,
     index::{Entry, Kind},
-    query::{SearchRequest, SearchResponse, Sort},
+    query::{Mode, SearchRequest, SearchResponse, Sort},
     rename::{self, Undo},
     settings_ui::OptionsWindow,
 };
@@ -149,6 +149,9 @@ pub(crate) enum Message {
     Undone(Result<String, String>),
     /// A thumbnail for the grid: its generation, result index and pixels.
     Thumbnail(u64, u32, PreviewContent),
+    /// The search mode and "Recent first" were written: how many choices,
+    /// and why it failed if it did.
+    RankingSaved(usize, Option<String>),
 }
 /// A thumbnail the grid asks for.
 struct ThumbJob {
@@ -274,6 +277,19 @@ pub(crate) struct App {
     entry: gtk::SearchEntry,
     /// Type filter next to the search box; its id is the search macro.
     filter: gtk::ComboBoxText,
+    /// How plain words match (`UiConfig::search_mode`) and "Recent first"
+    /// (`UiConfig::recent_first`), next to the search box.
+    mode_switch: gtk::ComboBoxText,
+    recent_toggle: gtk::ToggleButton,
+    search_mode: Mode,
+    recent_first: bool,
+    /// Saves the two in order (`client::RankingSaver`); `ranking_pending`
+    /// counts this window's choices not written yet. While any are, a value
+    /// from the saved settings is an older one of its own and is not
+    /// followed; with none, a different saved value (from the terminal
+    /// interface, say) is.
+    ranking_saver: crate::client::RankingSaver,
+    ranking_pending: usize,
     tree: gtk::TreeView,
     scroller: gtk::ScrolledWindow,
     data: Rc<RefCell<Option<SearchResponse>>>,
@@ -317,8 +333,8 @@ pub(crate) struct App {
     waiting_for_search: bool,
     /// The `hide_results_until_search` value the shown results follow.
     hide_until_search: bool,
-    /// Folded search terms of the shown results, for highlighting.
-    highlight: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// The query of the shown results, for highlighting what it matched.
+    highlight: Rc<RefCell<Option<crate::query::Query>>>,
     /// Roots whose drive or share is unavailable; their rows are greyed.
     offline: Rc<RefCell<Vec<Vec<u8>>>>,
     /// Result columns in order (Name, Path, Size, Modified, Type, Created, Items).
@@ -412,51 +428,41 @@ fn created(e: &Entry) -> String {
         })
         .unwrap_or_default()
 }
-/// Pango markup for `text` with every occurrence of the (folded) search
-/// terms in bold. Positions are found in the folded text and mapped back.
-fn highlight_markup(text: &str, terms: &[Vec<u8>]) -> String {
+/// The search modes in the switch beside the search box.
+const MODES: [(Mode, &str); 3] = [
+    (Mode::Exact, "Exact"),
+    (Mode::Fuzzy, "Fuzzy"),
+    (Mode::Both, "Both"),
+];
+fn mode_id(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Exact => "exact",
+        Mode::Fuzzy => "fuzzy",
+        Mode::Both => "both",
+    }
+}
+/// Pango markup for `text` with the byte `ranges` in bold: what
+/// `Query::name_ranges` found, plain words and `fuzzy:` letters alike.
+fn highlight_markup(text: &str, ranges: &[(u32, u32)]) -> String {
     let escaped = |s: &str| glib::markup_escape_text(s).to_string();
-    if terms.is_empty() {
-        return escaped(text);
-    }
-    let (folded, offsets) = crate::fold::fold_with_offsets(text);
-    let mut marks = vec![false; text.len()];
-    for term in terms {
-        if term.is_empty() {
-            continue;
-        }
-        for hit in memchr::memmem::find_iter(&folded, term) {
-            let (Some(&start), Some(&last)) = (offsets.get(hit), offsets.get(hit + term.len() - 1))
-            else {
-                continue;
-            };
-            let end = text[last..]
-                .char_indices()
-                .nth(1)
-                .map_or(text.len(), |(i, _)| last + i);
-            for m in &mut marks[start..end] {
-                *m = true;
-            }
-        }
-    }
-    if !marks.iter().any(|m| *m) {
-        return escaped(text);
-    }
     let mut out = String::with_capacity(text.len() + 16);
     let mut from = 0;
-    let mut bold = false;
-    for (i, _) in text.char_indices() {
-        if marks[i] != bold {
-            out.push_str(&escaped(&text[from..i]));
-            out.push_str(if marks[i] { "<b>" } else { "</b>" });
-            bold = marks[i];
-            from = i;
+    for &(start, end) in ranges {
+        let (start, end) = (start as usize, end as usize);
+        if start < from
+            || end > text.len()
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            continue;
         }
+        out.push_str(&escaped(&text[from..start]));
+        out.push_str("<b>");
+        out.push_str(&escaped(&text[start..end]));
+        out.push_str("</b>");
+        from = end;
     }
     out.push_str(&escaped(&text[from..]));
-    if bold {
-        out.push_str("</b>");
-    }
     out
 }
 fn modified(e: &Entry) -> String {
@@ -510,6 +516,10 @@ pub fn run_with_options(roots: Vec<PathBuf>, dir: PathBuf, launch: LaunchOptions
     let settings = backend.settings();
     window_state.lock().unwrap().owns_index = session.owns_index();
     let (messages, receiver) = async_channel::unbounded();
+    let ranking_messages = messages.clone();
+    let ranking_saver = crate::client::RankingSaver::new(backend.clone(), move |count, error| {
+        let _ = ranking_messages.send_blocking(Message::RankingSaved(count, error));
+    });
     let sender = messages.clone();
     emitter.set_waker(move || {
         let _ = sender.try_send(Message::Desktop);
@@ -631,8 +641,32 @@ pub fn run_with_options(roots: Vec<PathBuf>, dir: PathBuf, launch: LaunchOptions
     filter.set_margin_end(6);
     filter.set_margin_top(4);
     filter.set_margin_bottom(4);
+    let mode_switch = gtk::ComboBoxText::new();
+    for (mode, label) in MODES {
+        mode_switch.append(Some(mode_id(mode)), label);
+    }
+    mode_switch.set_active_id(Some(mode_id(settings.ui.search_mode)));
+    mode_switch.set_tooltip_text(Some(
+        "How words match: Exact (the name contains them), Fuzzy (their letters in order) \
+         or Both (exact matches first)",
+    ));
+    mode_switch.set_focus_on_click(false);
+    mode_switch.set_margin_end(6);
+    mode_switch.set_margin_top(4);
+    mode_switch.set_margin_bottom(4);
+    let recent_toggle = gtk::ToggleButton::with_label("Recent first");
+    recent_toggle.set_active(settings.ui.recent_first);
+    recent_toggle.set_tooltip_text(Some(
+        "Rank files you changed or opened recently higher (orders results by relevance)",
+    ));
+    recent_toggle.set_focus_on_click(false);
+    recent_toggle.set_margin_end(6);
+    recent_toggle.set_margin_top(4);
+    recent_toggle.set_margin_bottom(4);
     let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     search_row.pack_start(&entry, true, true, 0);
+    search_row.pack_start(&mode_switch, false, false, 0);
+    search_row.pack_start(&recent_toggle, false, false, 0);
     search_row.pack_start(&filter, false, false, 0);
     layout.pack_start(&search_row, false, false, 0);
     let empty_model = gtk::ListStore::new(&[u32::static_type()]);
@@ -768,6 +802,12 @@ pub fn run_with_options(roots: Vec<PathBuf>, dir: PathBuf, launch: LaunchOptions
         window: window.clone(),
         entry: entry.clone(),
         filter: filter.clone(),
+        mode_switch: mode_switch.clone(),
+        recent_toggle: recent_toggle.clone(),
+        search_mode: settings.ui.search_mode,
+        recent_first: settings.ui.recent_first,
+        ranking_saver,
+        ranking_pending: 0,
         tree: tree.clone(),
         scroller,
         data,
@@ -855,6 +895,20 @@ pub fn run_with_options(roots: Vec<PathBuf>, dir: PathBuf, launch: LaunchOptions
             a.remember();
             a.schedule();
         })
+    });
+    let target = weak.clone();
+    mode_switch.connect_changed(move |switch| {
+        let mode = MODES
+            .iter()
+            .map(|(mode, _)| *mode)
+            .find(|m| switch.active_id().as_deref() == Some(mode_id(*m)))
+            .unwrap_or_default();
+        with_app(&target, |a| a.set_ranking(mode, a.recent_first, true))
+    });
+    let target = weak.clone();
+    recent_toggle.connect_toggled(move |toggle| {
+        let on = toggle.is_active();
+        with_app(&target, |a| a.set_ranking(a.search_mode, on, true))
     });
     let target = weak.clone();
     entry.connect_key_press_event(move |_, event| {
@@ -1024,6 +1078,13 @@ fn restore_window(app: &AppRef) {
     if let Some(sort) = memory.sort {
         a.sort = sort;
         a.descending = memory.descending;
+        a.show_sort();
+    }
+    // Fuzzy, Both and Recent first list best matches first, also when they
+    // were chosen while the window was closed (in the terminal UI, say).
+    if a.search_mode != Mode::Exact || a.recent_first {
+        a.sort = Sort::Relevance;
+        a.descending = false;
         a.show_sort();
     }
     if !memory.filter.is_empty() {
@@ -1228,7 +1289,12 @@ fn build_columns(app: &AppRef) {
                 let value = match number {
                     0 => {
                         // Matches in bold; the Name column uses markup.
-                        let markup = highlight_markup(&e.display_name(), &highlight.borrow());
+                        let name = e.display_name();
+                        let ranges = highlight
+                            .borrow()
+                            .as_ref()
+                            .map_or_else(Vec::new, |q| q.name_ranges(&name));
+                        let markup = highlight_markup(&name, &ranges);
                         cell.set_property("markup", markup);
                         return;
                     }
@@ -2392,7 +2458,8 @@ impl App {
             (
                 a.window.clone(),
                 a.requested_key.0.clone(),
-                a.sort,
+                // The same order and matching as the list shows.
+                (a.sort, a.search_mode, a.recent_first),
                 a.descending,
                 a.backend.clone(),
                 a.messages.clone(),
@@ -2525,6 +2592,37 @@ impl App {
         }
         self.publish();
     }
+    /// The mode switch or "Recent first" changed: order by relevance when
+    /// either needs it (clicking a column still sorts by that column), search
+    /// again and, with `save`, keep the choice for the next start and the
+    /// terminal interface.
+    fn set_ranking(&mut self, mode: Mode, recent: bool, save: bool) {
+        if (mode, recent) == (self.search_mode, self.recent_first) {
+            return;
+        }
+        self.search_mode = mode;
+        self.recent_first = recent;
+        if mode != Mode::Exact || recent {
+            self.sort = Sort::Relevance;
+            self.descending = false;
+        } else if self.sort == Sort::Relevance {
+            self.sort = Sort::Name;
+            self.descending = false;
+        }
+        self.offset = 0;
+        self.show_sort();
+        self.remember();
+        self.schedule();
+        if !save {
+            // Show the new state. The widgets' handlers run inside these
+            // calls, find the app borrowed (`with_app`) and do nothing.
+            self.mode_switch.set_active_id(Some(mode_id(mode)));
+            self.recent_toggle.set_active(recent);
+            return;
+        }
+        self.ranking_pending += 1;
+        self.ranking_saver.save(mode, recent);
+    }
     fn show_sort(&self) {
         let title = match self.sort {
             Sort::Name => "Name",
@@ -2648,6 +2746,8 @@ impl App {
             descending: self.descending,
             limit: 10_000,
             offset: self.offset,
+            mode: self.search_mode,
+            recent: self.recent_first,
             ..Default::default()
         };
         let jobs = self.jobs.clone();
@@ -2679,6 +2779,10 @@ impl App {
         self.integration.configure(&desktop);
         self.integration.set_paused(status.paused);
         self.sync_saved_searches(&settings);
+        let saved = (settings.ui.search_mode, settings.ui.recent_first);
+        if self.ranking_pending == 0 && saved != (self.search_mode, self.recent_first) {
+            self.set_ranking(saved.0, saved.1, false);
+        }
         let offline: Vec<Vec<u8>> = status
             .offline
             .iter()
@@ -2798,9 +2902,8 @@ impl App {
         };
         let scroll = self.scroller.vadjustment().value();
         self.shown_key = Some(self.requested_key.clone());
-        *self.highlight.borrow_mut() = crate::query::Query::parse(&self.requested_key.0)
-            .map(|q| q.highlight_terms())
-            .unwrap_or_default();
+        *self.highlight.borrow_mut() =
+            crate::query::Query::parse_mode(&self.requested_key.0, self.search_mode).ok();
         // The GTK model stores only row IDs. Text and icons are requested for
         // visible rows, avoiding thousands of duplicated path strings.
         let model = gtk::ListStore::new(&[u32::static_type()]);
@@ -3005,6 +3108,17 @@ impl App {
                 a.spinner.stop();
                 a.status.set_text(&error);
                 a.publish();
+            }
+            Message::RankingSaved(count, error) => {
+                let mut a = app.borrow_mut();
+                a.ranking_pending = a.ranking_pending.saturating_sub(count);
+                if let Some(error) = error {
+                    a.status
+                        .set_text(&format!("Cannot save the search mode: {error}"));
+                } else if a.ranking_pending == 0 {
+                    // A change saved elsewhere while ours were pending.
+                    a.backend_changed();
+                }
             }
             Message::RunSearch(query) => {
                 app.borrow_mut().set_search(&query);
@@ -3717,7 +3831,7 @@ enum Export {
 fn export_results(
     backend: &Backend,
     query: &str,
-    sort: Sort,
+    (sort, mode, recent): (Sort, Mode, bool),
     descending: bool,
     path: &std::path::Path,
     format: Export,
@@ -3747,6 +3861,8 @@ fn export_results(
                 descending,
                 limit: 10_000,
                 offset,
+                mode,
+                recent,
                 ..Default::default()
             },
             None,
@@ -3857,5 +3973,22 @@ fn info(window: &gtk::Window, title: &str, text: &str) {
         dialog.set_title(title);
         dialog.connect_response(|d, _| d.close());
         dialog.show_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matched_ranges_become_bold_markup() {
+        let query = crate::query::Query::parse("fuzzy:lnts notes").unwrap();
+        let name = "learning-notes <v2>.md";
+        let markup = highlight_markup(name, &query.name_ranges(name));
+        assert_eq!(markup, "<b>l</b>earning-<b>notes</b> &lt;v2&gt;.md");
+        // Accented letters stay whole; a range past the end is skipped, the
+        // valid one after it still applies.
+        assert_eq!(highlight_markup("Știință", &[(0, 2)]), "<b>Ș</b>tiință");
+        assert_eq!(highlight_markup("ab", &[(1, 9), (0, 1)]), "<b>a</b>b");
     }
 }

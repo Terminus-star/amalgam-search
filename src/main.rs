@@ -31,8 +31,10 @@ enum Command {
         limit: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
-        #[arg(long,value_enum,default_value_t=Sort::Name)]
-        sort: Sort,
+        /// Result order (default: relevance with --mode fuzzy or both,
+        /// otherwise name)
+        #[arg(long, value_enum)]
+        sort: Option<Sort>,
         #[arg(long)]
         descending: bool,
         #[arg(long)]
@@ -44,6 +46,17 @@ enum Command {
         efu: bool,
         #[arg(long)]
         live: bool,
+        /// How plain words match: exact (Everything-style), fuzzy (as
+        /// `fuzzy:word`) or both (exact matches first); quoted text and
+        /// filters such as ext: stay exact
+        #[arg(long, value_enum, default_value_t = query::Mode::Exact)]
+        mode: query::Mode,
+        /// The same as --mode fuzzy
+        #[arg(long, conflicts_with = "mode")]
+        fuzzy: bool,
+        /// Under relevance order, do not favour recently changed or opened files
+        #[arg(long)]
+        no_recent: bool,
         /// Most threads to search with (default: all cores but one); not
         /// passed on to a daemon with --live
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1024))]
@@ -178,11 +191,21 @@ fn run() -> Result<()> {
             null,
             efu,
             live,
+            mode,
+            fuzzy,
+            no_recent,
             threads,
         } => {
             if let Some(threads) = threads {
                 query::set_threads(threads as usize);
             }
+            let mode = if fuzzy { query::Mode::Fuzzy } else { mode };
+            // Fuzzy matches are only useful best first.
+            let sort = sort.unwrap_or(if mode == query::Mode::Exact {
+                Sort::Name
+            } else {
+                Sort::Relevance
+            });
             let mut req = SearchRequest {
                 query,
                 limit,
@@ -191,6 +214,8 @@ fn run() -> Result<()> {
                 descending,
                 // JSON readers get each result's score, ranges and MIME type.
                 details: json,
+                mode,
+                recent: !no_recent,
                 ..Default::default()
             };
             if efu {

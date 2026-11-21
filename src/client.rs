@@ -219,3 +219,59 @@ impl Drop for Session {
         self.runtime.take();
     }
 }
+
+
+/// Saves the search mode and "Recent first" for a window or the terminal UI,
+/// in order. Every choice goes through one thread, and a burst of toggles is
+/// written once, as its last value, so an earlier choice can never land after
+/// a later one. `done` hears how many choices each write covered, and why it
+/// failed if it did, so the caller knows when none are still being saved.
+pub struct RankingSaver {
+    choices: std::sync::mpsc::Sender<(query::Mode, bool)>,
+}
+impl RankingSaver {
+    pub fn new(backend: Backend, done: impl Fn(usize, Option<String>) + Send + 'static) -> Self {
+        let (choices, queue) = std::sync::mpsc::channel::<(query::Mode, bool)>();
+        thread::spawn(move || {
+            // What the last write saved. Saving is checked against the
+            // revision, and the runtime's own copy (`Backend::settings`)
+            // takes the new one a moment after a save returns, so the next
+            // write must start from whichever is newer.
+            let mut written: Option<Settings> = None;
+            while let Ok(mut latest) = queue.recv() {
+                let mut count = 1;
+                while let Ok(newer) = queue.try_recv() {
+                    latest = newer;
+                    count += 1;
+                }
+                let mut error = None;
+                // A write refused because someone else saved meanwhile (the
+                // Options dialog, say) is made again on top of their change.
+                for _ in 0..10 {
+                    let mut settings = backend.settings();
+                    if let Some(mine) = written.as_ref().filter(|w| w.revision > settings.revision)
+                    {
+                        settings = mine.clone();
+                    }
+                    (settings.ui.search_mode, settings.ui.recent_first) = latest;
+                    match backend.apply_settings(settings) {
+                        Ok(saved) => {
+                            written = Some(saved);
+                            error = None;
+                            break;
+                        }
+                        Err(e) => {
+                            error = Some(format!("{e:#}"));
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+                done(count, error);
+            }
+        });
+        Self { choices }
+    }
+    pub fn save(&self, mode: query::Mode, recent: bool) {
+        let _ = self.choices.send((mode, recent));
+    }
+}

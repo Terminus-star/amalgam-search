@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -337,6 +337,8 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    /// How plain words match (`SearchRequest::mode`).
+    mode: Mode,
 }
 impl Parser {
     // Everything evaluates OR before implicit AND.
@@ -371,7 +373,13 @@ impl Parser {
         let result = match self.tokens.get(self.pos) {
             Some(Token::Not) => {
                 self.pos += 1;
-                Expr::Not(Box::new(self.atom()?))
+                // `!word` excludes names containing the word in every mode:
+                // read fuzzily, it would exclude any name with the word's
+                // letters in order. `!fuzzy:word` still asks for that.
+                let mode = std::mem::replace(&mut self.mode, Mode::Exact);
+                let inner = self.atom();
+                self.mode = mode;
+                Expr::Not(Box::new(inner?))
             }
             Some(Token::Open) => {
                 self.pos += 1;
@@ -383,7 +391,7 @@ impl Parser {
                 e
             }
             Some(Token::Word(text, literal)) => {
-                let e = term(text, *literal)?;
+                let e = term(text, *literal, self.mode)?;
                 self.pos += 1;
                 e
             }
@@ -551,7 +559,9 @@ fn range(text: &str, is_date: bool) -> Result<Range> {
     }
     Ok(r)
 }
-fn term(input: &str, literal: bool) -> Result<Expr> {
+/// One search word. `literal`: it was quoted. `mode`: how plain unquoted
+/// words match; quoted text, wildcards, `path:` and `wholeword:` stay exact.
+fn term(input: &str, literal: bool, mode: Mode) -> Result<Expr> {
     let mut text = input;
     let mut case = false;
     let mut path = false;
@@ -675,6 +685,28 @@ fn term(input: &str, literal: bool) -> Result<Expr> {
         bail!("Modifier needs a value");
     }
     path |= text.contains('/');
+    if mode != Mode::Exact && !literal && !regex && !path && !whole && !text.contains(['*', '?']) {
+        let fuzzy = Expr::Fuzzy {
+            needle: Needle::new(text),
+            case,
+            hits: None,
+        };
+        if mode == Mode::Fuzzy {
+            return Ok(fuzzy);
+        }
+        // Both: an exact match counts even where fuzzy matches nothing (a
+        // one-letter word), and `search` ranks exact matches first.
+        return Ok(Expr::Or(vec![
+            Expr::Literal {
+                needle: Needle::new(text),
+                path: false,
+                case,
+                whole: false,
+                dir_hits: Vec::new(),
+            },
+            fuzzy,
+        ]));
+    }
     if !regex && !text.contains(['*', '?']) {
         return Ok(Expr::Literal {
             needle: Needle::new(text),
@@ -919,10 +951,17 @@ fn fuzzy_scan<'t>(
 /// What besides the match makes a result likely to be the one wanted, added
 /// to its score under `Sort::Relevance` (weights measured on a 4M-entry index
 /// in scratch/fuzzy-proto): a shallow path, no build or cache folder on the
-/// way, and a recent change.
+/// way, and (with `SearchRequest::recent`) a recent change or a recent open.
 struct Signals<'t> {
     folders: &'t FolderSignals,
     now: i64,
+    /// Time signals on.
+    recent: bool,
+    /// Rows you opened recently and when (from `crate::recent`), with the
+    /// clock they are measured against: unlike changes, opens are not part
+    /// of the index, so they age from the present.
+    opened: Option<Arc<HashMap<u32, i64>>>,
+    clock: i64,
 }
 /// Per folder: its depth (folders on its path) and whether it is or lies in
 /// a noise folder. Depends only on the table, so it is built once per table
@@ -934,7 +973,10 @@ pub(crate) struct FolderSignals {
 const DEPTH_PENALTY: i64 = 3;
 const NOISE_PENALTY: i64 = 60;
 const RECENT_BONUS: i64 = 30;
-/// The bonus falls linearly to 0 over this time.
+/// A file you opened is a stronger hint than one that changed (builds and
+/// syncs change many files nobody looks for).
+const OPENED_BONUS: i64 = 60;
+/// Both bonuses fall linearly to 0 over this time.
 const RECENT_SECONDS: i64 = 30 * 86_400;
 /// Folders of generated or cached files, rarely what a search is after.
 const NOISE: &[&[u8]] = &[
@@ -963,11 +1005,17 @@ fn is_noise(name: &[u8]) -> bool {
 }
 impl<'t> Signals<'t> {
     /// `now` is the index's scan time, so the same index ranks changes the
-    /// same way.
-    fn new(table: &'t Table, now: i64) -> Self {
+    /// same way. `recent` turns the time signals on.
+    fn new(table: &'t Table, now: i64, recent: bool) -> Self {
         let memo = table.fuzzy_memo();
         let folders = memo.folders.get_or_init(|| FolderSignals::new(table));
-        Self { folders, now }
+        Self {
+            folders,
+            now,
+            recent,
+            opened: recent.then(|| memo.opened(table)),
+            clock: crate::index::now() as i64,
+        }
     }
 }
 /// Linear decay: `bonus` at age 0, nothing from `RECENT_SECONDS` on (or for
@@ -1021,7 +1069,13 @@ impl Signals<'_> {
             ),
         };
         let noisy = noisy || (row.kind == Kind::Folder && is_noise(table.name(i)));
-        let recent = fading(RECENT_BONUS, self.now - row.modified);
+        let mut recent = 0;
+        if self.recent {
+            recent += fading(RECENT_BONUS, self.now - row.modified);
+            if let Some(&opened) = self.opened.as_ref().and_then(|o| o.get(&(i as u32))) {
+                recent += fading(OPENED_BONUS, self.clock - opened);
+            }
+        }
         recent - DEPTH_PENALTY * depth - if noisy { NOISE_PENALTY } else { 0 }
     }
 }
@@ -1096,7 +1150,12 @@ pub(crate) struct FuzzyMemo {
     /// Per folder: depth and whether in a noise folder (see `Signals`),
     /// built on the first relevance query.
     folders: std::sync::OnceLock<FolderSignals>,
+    /// The rows of recently opened files, for the `crate::recent` version
+    /// they were looked up for.
+    opened: Mutex<Option<(u64, OpenedRows)>>,
 }
+/// Rows of recently opened files, with when (Unix seconds).
+type OpenedRows = Arc<HashMap<u32, i64>>;
 impl Clone for FuzzyMemo {
     fn clone(&self) -> Self {
         Self::default()
@@ -1112,6 +1171,37 @@ impl FuzzyMemo {
         // A panic mid-update leaves at worst a stale entry list, still valid.
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Which rows are recently opened files, and when: each path from
+    /// `crate::recent` looked up in the table (a binary search over paths,
+    /// about a millisecond for a thousand files), redone only when the
+    /// desktop's records change.
+    fn opened(&self, table: &Table) -> Arc<HashMap<u32, i64>> {
+        let accessed = crate::recent::accessed();
+        let mut slot = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((version, rows)) = slot.as_ref()
+            && *version == accessed.version
+        {
+            return rows.clone();
+        }
+        let rows = Arc::new(rows_of(table, &accessed.times));
+        *slot = Some((accessed.version, rows.clone()));
+        rows
+    }
+}
+/// The rows of the paths in `times` that the table holds, with their times.
+fn rows_of(table: &Table, times: &HashMap<Vec<u8>, i64>) -> HashMap<u32, i64> {
+    let mut rows = HashMap::new();
+    let mut path = Vec::new();
+    for (wanted, &time) in times {
+        let i = table.lower_bound(wanted);
+        if i < table.len() {
+            table.write_path(i, &mut path);
+            if path == *wanted {
+                rows.insert(i as u32, time);
+            }
+        }
+    }
+    rows
 }
 #[derive(Default)]
 struct FuzzyCache {
@@ -2033,6 +2123,10 @@ impl Query {
         ranges
     }
     pub fn parse(input: &str) -> Result<Self> {
+        Self::parse_mode(input, Mode::Exact)
+    }
+    /// `parse`, with plain words matching as `mode` says.
+    pub fn parse_mode(input: &str, mode: Mode) -> Result<Self> {
         if input.len() > 4096 {
             bail!("Query exceeds 4096 bytes");
         }
@@ -2044,6 +2138,7 @@ impl Query {
             tokens,
             pos: 0,
             depth: 0,
+            mode,
         };
         let expr = p.and()?;
         if p.pos != p.tokens.len() {
@@ -2100,6 +2195,22 @@ pub enum Sort {
     /// Best `fuzzy:` score first; ties in name order.
     Relevance,
 }
+/// How plain words match. Quoted text, wildcards and filters (`ext:`,
+/// `path:`, `ww:`, ...) mean the same in every mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Everything-style: the name contains the word.
+    #[default]
+    Exact,
+    /// The name contains the word's letters in order (`fuzzy:word`).
+    Fuzzy,
+    /// Either; under `Sort::Relevance` every exact match comes first.
+    Both,
+}
+/// Added to the score of a row the query matches exactly, in `Mode::Both`:
+/// more than any fuzzy score plus signals, so exact matches stay on top.
+const EXACT_FIRST: i64 = 1 << 24;
 /// The extension of a file name (after the last dot; none for `.hidden`).
 pub fn extension(name: &[u8]) -> &[u8] {
     match name.iter().rposition(|b| *b == b'.') {
@@ -2124,6 +2235,28 @@ pub struct SearchRequest {
     /// if it is still running (one session per search box, say).
     #[serde(default)]
     pub session: Option<String>,
+    /// Plain words match fuzzily, as if each were a `fuzzy:` term; quoted
+    /// text and filters (`ext:`, `path:`, ...) keep their meaning. The same
+    /// as `mode: fuzzy`, kept for older clients.
+    #[serde(default)]
+    pub fuzzy: bool,
+    /// How plain words match.
+    #[serde(default)]
+    pub mode: Mode,
+    /// Under `Sort::Relevance`, favour files changed or opened recently
+    /// (opened: from the desktop's records, see `recent`). Off ranks by the
+    /// match and the path alone.
+    #[serde(default = "yes")]
+    pub recent: bool,
+}
+fn yes() -> bool {
+    true
+}
+impl SearchRequest {
+    /// `mode`, or `Mode::Fuzzy` when an older client set `fuzzy`.
+    pub fn mode(&self) -> Mode {
+        if self.fuzzy { Mode::Fuzzy } else { self.mode }
+    }
 }
 impl Default for SearchRequest {
     fn default() -> Self {
@@ -2136,6 +2269,9 @@ impl Default for SearchRequest {
             id: None,
             details: false,
             session: None,
+            fuzzy: false,
+            mode: Mode::Exact,
+            recent: true,
         }
     }
 }
@@ -2175,13 +2311,27 @@ pub fn search(
         bail!("Query cancelled");
     }
     let table = &snapshot.entries;
-    let mut query = Query::parse(&request.query)?;
+    let mode = request.mode();
+    let mut query = Query::parse_mode(&request.query, mode)?;
     query.0.prepare(table);
     query.0.fill_fuzzy(table, &cancelled)?;
     let limit = request.limit.min(10_000);
     let bits = match query.0 {
         Expr::All => None,
         _ => Some(query.0.eval(table, &cancelled)?),
+    };
+    // Both: the rows the query matches read exactly, ranked above the
+    // fuzzy-only ones (one more evaluation, only when the order needs it).
+    let exact = if mode == Mode::Both
+        && (request.sort == Sort::Relevance || request.details)
+        && !matches!(query.0, Expr::All)
+    {
+        let mut exact = Query::parse_mode(&request.query, Mode::Exact)?;
+        exact.0.prepare(table);
+        exact.0.fill_fuzzy(table, &cancelled)?;
+        Some(exact.0.eval(table, &cancelled)?)
+    } else {
+        None
     };
     let wanted = |i: usize| bits.as_ref().is_none_or(|b| b.get(i));
     let total = bits.as_ref().map_or(table.len(), Bits::count);
@@ -2242,16 +2392,19 @@ pub fn search(
                     0 => crate::index::now() as i64,
                     at => at as i64,
                 };
-                let signals = Signals::new(table, now);
+                let signals = Signals::new(table, now, request.recent);
                 // Large hit sets (short queries) are scored on all threads.
                 let part = scored.len().div_ceil(scan_threads()).max(1 << 14);
                 std::thread::scope(|s| {
                     for chunk in scored.chunks_mut(part) {
-                        let signals = &signals;
+                        let (signals, exact) = (&signals, exact.as_ref());
                         s.spawn(move || {
                             for (score, row) in chunk {
                                 let row = *row as usize;
                                 *score += signals.of(table, row);
+                                if exact.is_some_and(|e| e.get(row)) {
+                                    *score += EXACT_FIRST;
+                                }
                             }
                         });
                     }
@@ -2373,7 +2526,14 @@ pub fn search(
         }
     };
     let details = if request.details {
-        details(&query, snapshot, table, &page)
+        details(
+            &query,
+            snapshot,
+            table,
+            &page,
+            request.recent,
+            exact.as_ref(),
+        )
     } else {
         Vec::new()
     };
@@ -2388,12 +2548,14 @@ pub fn search(
 }
 
 /// The score, matched ranges and MIME type of each row of a page; the score
-/// is what `Sort::Relevance` orders by.
+/// is what `Sort::Relevance` orders by (`recent`, and `exact` in Both mode).
 fn details(
     query: &Query,
     snapshot: &Snapshot,
     table: &Table,
     page: &[u32],
+    recent: bool,
+    exact: Option<&Bits>,
 ) -> Vec<Detail> {
     let mut terms = Vec::new();
     query.0.fuzzy_terms(&mut terms);
@@ -2405,7 +2567,7 @@ fn details(
         0 => crate::index::now() as i64,
         at => at as i64,
     };
-    let signals = Signals::new(table, now);
+    let signals = Signals::new(table, now, recent);
     page.iter()
         .map(|&row| {
             let row = row as usize;
@@ -2420,8 +2582,13 @@ fn details(
                 Kind::Link => Some("inode/symlink".to_owned()),
                 _ => crate::mime::by_name(name).map(str::to_owned),
             };
+            let first = if exact.is_some_and(|e| e.get(row)) {
+                EXACT_FIRST
+            } else {
+                0
+            };
             Detail {
-                score: fuzzy + signals.of(table, row),
+                score: fuzzy + signals.of(table, row) + first,
                 // Ranges are byte offsets, so only for names that are text.
                 ranges: std::str::from_utf8(name)
                     .map_or_else(|_| Vec::new(), |n| query.name_ranges(n)),
@@ -2537,6 +2704,23 @@ mod tests {
             "infolder:/data",
             "size:>4mb",
             "folder: size:>0",
+            "fuzzy:mrs",
+            "fuzzy:rdm",
+            "fuzzy:RDM",
+            "case:fuzzy:RDM",
+            "case:fuzzy:rdm",
+            "fuzzy:stnt",
+            "fuzzy:ȘTIINȚĂ",
+            "case:fuzzy:Știință",
+            "fuzzy:ete",
+            "fuzzy:zzz",
+            "!fuzzy:rdm",
+            "fuzzy:img jpg",
+            "fuzzy:md | fuzzy:json",
+            "fuzzy:st ext:txt",
+            "fuzzy:s",
+            "!fuzzy:s",
+            "fuzzy:",
         ] {
             let mut q = Query::parse(query).unwrap();
             q.0.prepare(&table);
@@ -2574,6 +2758,36 @@ mod tests {
         let got: Vec<usize> = bits.ones_iter().collect();
         assert_eq!(got.len(), 120_000);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn fuzzy_mode_makes_plain_words_fuzzy_and_leaves_the_rest() {
+        let kinds = |q: &str| -> Vec<&'static str> {
+            let expr = Query::parse_mode(q, Mode::Fuzzy).unwrap().0;
+            let one = |e: &Expr| match e {
+                Expr::Fuzzy { .. } => "fuzzy",
+                Expr::Literal { .. } => "exact",
+                Expr::Ext(_) => "ext",
+                Expr::Not(_) => "not",
+                _ => "other",
+            };
+            match &expr {
+                Expr::And(v) => v.iter().map(one).collect(),
+                e => vec![one(e)],
+            }
+        };
+        assert_eq!(kinds("lnotes"), ["fuzzy"]);
+        assert_eq!(kinds("lnotes ext:md"), ["fuzzy", "ext"]);
+        // Quoted text, paths and whole words stay exact.
+        assert_eq!(kinds("\"exact name\""), ["exact"]);
+        assert_eq!(kinds("docs/ lnotes"), ["exact", "fuzzy"]);
+        assert_eq!(kinds("ww:notes"), ["exact"]);
+        assert_eq!(kinds("!tmp"), ["not"]);
+        // Without the mode, plain words are exact as always.
+        assert!(matches!(
+            Query::parse("lnotes").unwrap().0,
+            Expr::Literal { .. }
+        ));
     }
 
     #[test]
@@ -2935,5 +3149,194 @@ mod tests {
         let old = Entry::new(b"/b".to_vec(), Kind::File, 1, (month_start - 1) as i64);
         assert!(q.matches(&recent) && !q.matches(&old));
         assert!(Query::parse("dc:2025..lastmonth").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use crate::index::Entry;
+
+    fn snapshot(paths: &[(&str, i64)], now: i64) -> Snapshot {
+        let entries = paths
+            .iter()
+            .map(|(p, age_days)| {
+                Entry::new(
+                    p.as_bytes().to_vec(),
+                    Kind::File,
+                    1,
+                    now - age_days * 86_400,
+                )
+            })
+            .collect();
+        Snapshot {
+            entries: Table::from_entries(entries).into(),
+            scanned_at: now as u64,
+            ..Default::default()
+        }
+    }
+    fn names(snapshot: &Snapshot, request: SearchRequest) -> Vec<String> {
+        search(snapshot, &request, None)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.display_name())
+            .collect()
+    }
+
+    #[test]
+    fn both_mode_puts_every_exact_match_before_fuzzy_ones() {
+        let now = 1_800_000_000;
+        // The fuzzy-only names are shallower and newer, so without the
+        // exact-first rule they would win.
+        let s = snapshot(
+            &[
+                ("/r/a/b/c/lnotes-old.txt", 400),
+                ("/r/a/b/c/my-lnotes.md", 400),
+                ("/r/learning-notes.md", 0),
+                ("/r/linux-notes.rst", 0),
+                ("/r/readme.md", 0),
+            ],
+            now,
+        );
+        let request = |mode| SearchRequest {
+            query: "lnotes".into(),
+            sort: Sort::Relevance,
+            mode,
+            ..Default::default()
+        };
+        let both = names(&s, request(Mode::Both));
+        assert_eq!(both.len(), 4);
+        let mut exact: Vec<_> = both[..2].to_vec();
+        exact.sort();
+        assert_eq!(exact, ["lnotes-old.txt", "my-lnotes.md"]);
+        // Exact finds only the two; fuzzy finds all four, the new ones first.
+        assert_eq!(names(&s, request(Mode::Exact)).len(), 2);
+        let fuzzy = names(&s, request(Mode::Fuzzy));
+        assert_eq!(fuzzy.len(), 4);
+        assert!(fuzzy[0] == "learning-notes.md" || fuzzy[0] == "linux-notes.rst");
+        // A one-letter word: too short for fuzzy, still found exactly.
+        let one = SearchRequest {
+            query: "x".into(),
+            sort: Sort::Relevance,
+            mode: Mode::Both,
+            ..Default::default()
+        };
+        assert_eq!(names(&s, one), ["linux-notes.rst", "lnotes-old.txt"]);
+        // An old client's `fuzzy: true` still means fuzzy.
+        let old = SearchRequest {
+            fuzzy: true,
+            ..request(Mode::Exact)
+        };
+        assert_eq!(names(&s, old).len(), 4);
+    }
+
+    #[test]
+    fn recent_toggle_turns_the_time_signals_on_and_off() {
+        let now = 1_800_000_000;
+        let s = snapshot(&[("/r/a-old.md", 400), ("/r/b-new.md", 0)], now);
+        let request = |recent| SearchRequest {
+            query: "md".into(),
+            sort: Sort::Relevance,
+            recent,
+            ..Default::default()
+        };
+        assert_eq!(names(&s, request(true)), ["b-new.md", "a-old.md"]);
+        // Off: equal scores, so name order.
+        assert_eq!(names(&s, request(false)), ["a-old.md", "b-new.md"]);
+    }
+
+    #[test]
+    fn recently_opened_rows_get_their_bonus() {
+        let now = 1_800_000_000;
+        let s = snapshot(&[("/r/a.md", 400), ("/r/b.md", 400)], now);
+        let table = &s.entries;
+        let times = HashMap::from([
+            (b"/r/b.md".to_vec(), now - 86_400),
+            (b"/elsewhere/c.md".to_vec(), now),
+        ]);
+        let opened = rows_of(table, &times);
+        let b = (0..table.len())
+            .find(|&i| table.name(i) == b"b.md")
+            .unwrap();
+        assert_eq!(opened, HashMap::from([(b as u32, now - 86_400)]));
+        let signals = Signals {
+            folders: table
+                .fuzzy_memo()
+                .folders
+                .get_or_init(|| FolderSignals::new(table)),
+            now,
+            recent: true,
+            opened: Some(Arc::new(opened)),
+            clock: now,
+        };
+        let a = 1 - b;
+        // A day old: 29/30 of the bonus.
+        assert_eq!(
+            signals.of(table, b) - signals.of(table, a),
+            OPENED_BONUS * 29 / 30
+        );
+        let off = Signals {
+            recent: false,
+            ..signals
+        };
+        assert_eq!(off.of(table, b), off.of(table, a));
+    }
+
+    #[test]
+    fn negated_words_stay_exact_in_every_mode() {
+        let now = 1_800_000_000;
+        let s = snapshot(&[("/r/draft-notes.md", 1), ("/r/dark-rafts.md", 1)], now);
+        for mode in [Mode::Exact, Mode::Fuzzy, Mode::Both] {
+            let request = SearchRequest {
+                query: "md !draft".into(),
+                mode,
+                ..Default::default()
+            };
+            // Only the name containing "draft" is excluded, not the one
+            // with d-r-a-f-t in order.
+            assert_eq!(names(&s, request), ["dark-rafts.md"], "{mode:?}");
+        }
+        let fuzzy = SearchRequest {
+            query: "md !fuzzy:draft".into(),
+            ..Default::default()
+        };
+        assert!(names(&s, fuzzy).is_empty());
+    }
+
+    #[test]
+    fn both_mode_highlights_whole_words_not_scattered_letters() {
+        let q = Query::parse_mode("notes", Mode::Both).unwrap();
+        assert_eq!(q.name_ranges("my-notes.md"), [(3, 8)]);
+        // No whole word: the fuzzy letters.
+        let q = Query::parse_mode("nts", Mode::Both).unwrap();
+        assert_eq!(q.name_ranges("notes"), [(0, 1), (2, 3), (4, 5)]);
+    }
+}
+
+#[cfg(test)]
+mod empty_index {
+    use super::*;
+
+    /// A new data folder, or an index still loading, has no rows; every kind
+    /// of search must answer "nothing" rather than fail.
+    #[test]
+    fn every_mode_and_sort_answers_an_empty_index() {
+        let snapshot = Snapshot::default();
+        for mode in [Mode::Exact, Mode::Fuzzy, Mode::Both] {
+            for sort in [Sort::Name, Sort::Path, Sort::Relevance] {
+                for query in ["notes", "n", "ext:md", "\"a b\"", "!x"] {
+                    let request = SearchRequest {
+                        query: query.into(),
+                        sort,
+                        mode,
+                        details: true,
+                        ..Default::default()
+                    };
+                    let response = search(&snapshot, &request, None).unwrap();
+                    assert_eq!(response.total, 0, "{query} {mode:?} {sort:?}");
+                }
+            }
+        }
     }
 }

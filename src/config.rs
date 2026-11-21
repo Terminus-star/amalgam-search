@@ -603,6 +603,11 @@ pub struct UiConfig {
     /// Opening a folder lists it in Amalgam Search (`parent:` search) instead
     /// of opening the file manager.
     pub open_folders_inside: bool,
+    /// How plain words match in the window and the terminal interface.
+    pub search_mode: crate::query::Mode,
+    /// Rank recently changed and opened files higher (the "Recent first"
+    /// toggle); results are then ordered by relevance.
+    pub recent_first: bool,
 }
 /// A named search that the filter drop-down adds to whatever is typed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,6 +631,8 @@ impl Default for UiConfig {
             history_limit: 200,
             filters: Vec::new(),
             open_folders_inside: false,
+            search_mode: crate::query::Mode::Exact,
+            recent_first: false,
         }
     }
 }
