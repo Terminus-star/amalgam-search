@@ -44,6 +44,10 @@ enum Command {
         efu: bool,
         #[arg(long)]
         live: bool,
+        /// Most threads to search with (default: all cores but one); not
+        /// passed on to a daemon with --live
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1024))]
+        threads: Option<u64>,
     },
     /// Maintain a live index and serve a local Unix socket
     Daemon {
@@ -109,7 +113,22 @@ enum Command {
         json: bool,
     },
 }
-fn main() -> Result<()> {
+/// Exit codes as fzf and grep use them: 0 found something, 1 found nothing,
+/// 2 failed. (An interrupted search ends with 130, the shell's code for Ctrl+C.)
+const NO_MATCH: i32 = 1;
+const FAILED: u8 = 2;
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            std::process::ExitCode::from(FAILED)
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let args = Args::parse();
     let custom_dir = args.data_dir.clone();
     if custom_dir.is_none()
@@ -159,13 +178,20 @@ fn main() -> Result<()> {
             null,
             efu,
             live,
+            threads,
         } => {
+            if let Some(threads) = threads {
+                query::set_threads(threads as usize);
+            }
             let mut req = SearchRequest {
                 query,
                 limit,
                 offset,
                 sort,
                 descending,
+                // JSON readers get each result's score, ranges and MIME type.
+                details: json,
+                ..Default::default()
             };
             if efu {
                 // Every match, page by page.
@@ -196,6 +222,9 @@ fn main() -> Result<()> {
                     }
                 }
                 out.flush()?;
+                if req.offset == 0 {
+                    std::process::exit(NO_MATCH);
+                }
                 return Ok(());
             }
             let response = if live {
@@ -232,6 +261,10 @@ fn main() -> Result<()> {
                         " · saved snapshot (use --live for daemon)"
                     }
                 );
+            }
+            if response.total == 0 {
+                std::io::stdout().flush()?;
+                std::process::exit(NO_MATCH);
             }
         }
         Command::Daemon {

@@ -15,6 +15,7 @@ pub mod history;
 pub mod index;
 pub mod integrations;
 pub mod journal;
+pub mod mime;
 pub mod mounts;
 pub mod query;
 pub mod rename;

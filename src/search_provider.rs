@@ -62,12 +62,12 @@ impl Searcher {
         if text.chars().count() < 2 {
             return Vec::new();
         }
+        // Relevance: recent, shallow files outside cache folders first.
         let request = SearchRequest {
             query: text.to_owned(),
-            sort: Sort::Modified,
-            descending: true,
+            sort: Sort::Relevance,
             limit: CANDIDATES,
-            offset: 0,
+            ..Default::default()
         };
         let live = store::socket_path(&self.dir, "search.sock")
             .exists()
@@ -96,8 +96,8 @@ impl Searcher {
     }
 }
 /// Orders matches for a launcher: names that start with the first word
-/// first, then visible files before hidden ones; otherwise the most
-/// recently modified first (the order they arrive in).
+/// first, then visible files before hidden ones; otherwise by relevance
+/// (the order they arrive in).
 fn rank(mut entries: Vec<Entry>, text: &str) -> Vec<Entry> {
     let first = crate::fold::fold(text.split_whitespace().next().unwrap_or("").as_bytes());
     entries.sort_by_key(|e| {

@@ -2634,6 +2634,7 @@ impl App {
                 total: 0,
                 generation: self.last_generation,
                 elapsed_ms: 0.,
+                ..Default::default()
             });
             return;
         }
@@ -2643,6 +2644,7 @@ impl App {
             descending: self.descending,
             limit: 10_000,
             offset: self.offset,
+            ..Default::default()
         };
         let jobs = self.jobs.clone();
         let current = self.query_version.clone();
@@ -3741,6 +3743,7 @@ fn export_results(
                 descending,
                 limit: 10_000,
                 offset,
+                ..Default::default()
             },
             None,
         )?;

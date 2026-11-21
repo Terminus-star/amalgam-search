@@ -10,19 +10,32 @@
 #                   file (~0.5 s per keystroke).
 #   --null/--read0  paths are NUL-separated, so names containing newlines survive.
 #
-# Usage:  fm-fzf [initial query]        e.g.  fm-fzf 'ext:pdf invoice'
+# Usage:  fm-fzf [--in FOLDER] [initial query]   e.g.  fm-fzf 'ext:pdf invoice'
 # Prints the selected path on stdout,   e.g.  nvim "$(fm-fzf)"
+# --in limits every search to FOLDER (used by the Yazi plugin).
 
 set -euo pipefail
 
 limit=500
 
+# A folder to search in becomes a hidden `path:"FOLDER/"` term in front of
+# each query, quoted for the shell fzf runs the search in.
+scope=''
+header='Everything syntax: ext:pdf  size:>10mb  dm:today  !word  a|b  <a b>'
+if [ "${1:-}" = --in ]; then
+  printf -v scope '%q' "path:\"${2%/}/\" "
+  header="In ${2%/}/   $header"
+  shift 2
+fi
+
 # The command fzf runs for each query. fzf replaces {q} with the current query,
 # already shell-quoted. `--` stops a query such as -foo being read as an option.
-# `|| true` keeps fzf from reporting an error when nothing matches.
-search="ams search --live --null --limit $limit -- {q} 2>/dev/null \
-  || ams search --null --limit $limit -- {q} 2>/dev/null \
-  || true"
+# ams exits 1 when nothing matches and 2 on an error (no running service, say):
+# only an error falls back to the saved index. The final `true` keeps fzf from
+# reporting an error when nothing matches.
+search="ams search --live --null --limit $limit -- $scope{q} 2>/dev/null; \
+  [ \$? -eq 2 ] && ams search --null --limit $limit -- $scope{q} 2>/dev/null; \
+  true"
 
 # Preview: folder contents for folders, the first 200 lines of a file otherwise.
 preview='if [ -d {} ]; then eza -la --color=always {}; else bat --color=always --style=plain --line-range=:200 {} 2>/dev/null || file {}; fi'
@@ -32,7 +45,7 @@ exec fzf \
   --read0 \
   --query "$*" \
   --prompt 'ams> ' \
-  --header 'Everything syntax: ext:pdf  size:>10mb  dm:today  !word  a|b  <a b>' \
+  --header "$header" \
   --bind "start:reload:$search" \
   --bind "change:reload:sleep 0.05; $search" \
   --preview "$preview" \

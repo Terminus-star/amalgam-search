@@ -199,7 +199,26 @@ pub fn request(dir: &Path, request: &Request) -> Result<Response> {
         .read_line(&mut response)?;
     Ok(serde_json::from_str(&response)?)
 }
-fn handle_client(mut stream: UnixStream, handle: &Handle) {
+/// Per `SearchRequest::session`, the number of the newest request. A search
+/// stops once its number is no longer the newest, the way fzf and tv drop a
+/// query as soon as another keystroke arrives; that also frees a worker.
+#[derive(Default)]
+struct Sessions(Mutex<HashMap<String, Arc<AtomicU64>>>);
+impl Sessions {
+    /// At most this many names are remembered; more start the table afresh
+    /// (searches already running keep their counter).
+    const KEEP: usize = 64;
+    fn ticket(&self, name: &str) -> (Arc<AtomicU64>, u64) {
+        let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions.len() >= Self::KEEP && !sessions.contains_key(name) {
+            sessions.clear();
+        }
+        let counter = sessions.entry(name.to_owned()).or_default().clone();
+        let number = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        (counter, number)
+    }
+}
+fn handle_client(mut stream: UnixStream, handle: &Handle, sessions: &Sessions) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
@@ -218,8 +237,10 @@ fn handle_client(mut stream: UnixStream, handle: &Handle) {
         }
         match serde_json::from_str::<Request>(&line)? {
             Request::Search(r) => {
-                let snapshot = handle.state.read().unwrap().snapshot.clone();
-                search = Some(query::search(&snapshot, &r, None)?);
+                let snapshot = handle.snapshot()?;
+                let ticket = r.session.as_deref().map(|name| sessions.ticket(name));
+                let cancel = ticket.as_ref().map(|(counter, n)| (counter.as_ref(), *n));
+                search = Some(query::search(&snapshot, &r, cancel)?);
             }
             Request::Status => {}
             Request::Rescan => handle.rescan(None)?,
@@ -272,9 +293,10 @@ pub fn serve(runtime: &Runtime, dir: &Path) -> Result<()> {
     Ok(())
 }
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -296,15 +318,17 @@ impl Server {
         let join = thread::spawn(move || {
             let (tx, rx) = mpsc::sync_channel::<UnixStream>(16);
             let rx = Arc::new(Mutex::new(rx));
+            let sessions = Arc::new(Sessions::default());
             let mut workers = Vec::new();
             for _ in 0..4 {
                 let rx = rx.clone();
                 let handle = server_handle.clone();
+                let sessions = sessions.clone();
                 workers.push(thread::spawn(move || {
                     loop {
                         let stream = rx.lock().unwrap().recv();
                         match stream {
-                            Ok(stream) => handle_client(stream, &handle),
+                            Ok(stream) => handle_client(stream, &handle, &sessions),
                             Err(_) => break,
                         }
                     }
@@ -340,5 +364,55 @@ impl Drop for Server {
             let _ = join.join();
         }
         let _ = fs::remove_file(&self.socket);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_newer_request_in_a_session_cancels_the_older() {
+        let sessions = Sessions::default();
+        let (first, n1) = sessions.ticket("box");
+        let (other, n3) = sessions.ticket("another box");
+        let stale = |counter: &AtomicU64, n| counter.load(Ordering::Relaxed) != n;
+        assert!(!stale(&first, n1));
+        let (_, n2) = sessions.ticket("box");
+        assert!(stale(&first, n1) && !stale(&first, n2));
+        assert!(!stale(&other, n3));
+        // The stale search gives up instead of running to the end.
+        let snapshot = Snapshot::default();
+        let request = query::SearchRequest::default();
+        assert!(query::search(&snapshot, &request, Some((&first, n1))).is_err());
+        assert!(query::search(&snapshot, &request, Some((&first, n2))).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod protocol {
+    use super::*;
+
+    /// The request in docs/socket-protocol.md parses as documented.
+    #[test]
+    fn documented_search_request() {
+        let line = r#"{"command": "search", "query": "fuzzy:lnotes ext:md", "sort": "Relevance",
+ "descending": false, "limit": 20, "offset": 0,
+ "id": 7, "session": "launcher-1", "details": true, "fuzzy": false}"#;
+        let Request::Search(r) = serde_json::from_str(line).unwrap() else {
+            panic!("not a search");
+        };
+        assert_eq!(r.sort, query::Sort::Relevance);
+        assert_eq!(
+            (r.id, r.session.as_deref(), r.details),
+            (Some(7), Some("launcher-1"), true)
+        );
+        // Older clients that send only the first fields still work.
+        let old = r#"{"command": "search", "query": "x", "sort": "Name", "descending": false,
+                      "limit": 5, "offset": 0}"#;
+        assert!(matches!(
+            serde_json::from_str(old).unwrap(),
+            Request::Search(_)
+        ));
     }
 }

@@ -916,6 +916,115 @@ fn fuzzy_scan<'t>(
     }
     Ok(hits)
 }
+/// What besides the match makes a result likely to be the one wanted, added
+/// to its score under `Sort::Relevance` (weights measured on a 4M-entry index
+/// in scratch/fuzzy-proto): a shallow path, no build or cache folder on the
+/// way, and a recent change.
+struct Signals<'t> {
+    folders: &'t FolderSignals,
+    now: i64,
+}
+/// Per folder: its depth (folders on its path) and whether it is or lies in
+/// a noise folder. Depends only on the table, so it is built once per table
+/// (kept in its `FuzzyMemo`).
+pub(crate) struct FolderSignals {
+    depth: Vec<u16>,
+    noisy: Vec<bool>,
+}
+const DEPTH_PENALTY: i64 = 3;
+const NOISE_PENALTY: i64 = 60;
+const RECENT_BONUS: i64 = 30;
+/// The bonus falls linearly to 0 over this time.
+const RECENT_SECONDS: i64 = 30 * 86_400;
+/// Folders of generated or cached files, rarely what a search is after.
+const NOISE: &[&[u8]] = &[
+    b"node_modules",
+    b".git",
+    b".cache",
+    b"target",
+    b"__pycache__",
+    b".venv",
+    b"venv",
+    b"site-packages",
+    b".npm",
+    b".gradle",
+    b".m2",
+    b"registry",
+    b"Trash",
+    b"$Recycle.Bin",
+    b"WinSxS",
+];
+/// Matched ignoring case: Windows writes `Temp` and `LocalCache`.
+const NOISE_ANY_CASE: &[&[u8]] = &[b"cache", b"caches", b"localcache", b"temp", b"tmp"];
+fn is_noise(name: &[u8]) -> bool {
+    NOISE.contains(&name)
+        || name.starts_with(b".Trash-")
+        || NOISE_ANY_CASE.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+impl<'t> Signals<'t> {
+    /// `now` is the index's scan time, so the same index ranks changes the
+    /// same way.
+    fn new(table: &'t Table, now: i64) -> Self {
+        let memo = table.fuzzy_memo();
+        let folders = memo.folders.get_or_init(|| FolderSignals::new(table));
+        Self { folders, now }
+    }
+}
+/// Linear decay: `bonus` at age 0, nothing from `RECENT_SECONDS` on (or for
+/// a time in the future).
+fn fading(bonus: i64, age: i64) -> i64 {
+    if (0..RECENT_SECONDS).contains(&age) {
+        bonus * (RECENT_SECONDS - age) / RECENT_SECONDS
+    } else {
+        0
+    }
+}
+impl FolderSignals {
+    fn new(table: &Table) -> Self {
+        let dirs = table.dirs();
+        let (mut depth, mut noisy) = (
+            Vec::with_capacity(dirs.len()),
+            Vec::with_capacity(dirs.len()),
+        );
+        for i in 0..dirs.len() {
+            // Folder ids are in path order, so a parent comes first. A
+            // folder's own name can hold several components (a root, or a
+            // folder whose parent is not indexed), so count them all.
+            let parent = dirs.parent(i) as usize;
+            let (d, n): (u16, bool) = if parent < i {
+                (depth[parent], noisy[parent])
+            } else {
+                (0, false)
+            };
+            let (count, noise) = dirs
+                .name(i)
+                .split(|&b| b == b'/')
+                .filter(|p| !p.is_empty())
+                .fold((0u16, false), |(c, z), p| {
+                    (c.saturating_add(1), z || is_noise(p))
+                });
+            depth.push(d.saturating_add(count));
+            noisy.push(n || noise);
+        }
+        Self { depth, noisy }
+    }
+}
+impl Signals<'_> {
+    fn of(&self, table: &Table, i: usize) -> i64 {
+        let row = table.row(i);
+        // Depth counts the folders on the path to the entry.
+        let (depth, noisy) = match row.dir {
+            NO_DIR => (0, false),
+            dir => (
+                i64::from(self.folders.depth[dir as usize]),
+                self.folders.noisy[dir as usize],
+            ),
+        };
+        let noisy = noisy || (row.kind == Kind::Folder && is_noise(table.name(i)));
+        let recent = fading(RECENT_BONUS, self.now - row.modified);
+        recent - DEPTH_PENALTY * depth - if noisy { NOISE_PENALTY } else { 0 }
+    }
+}
 
 /// The text `fuzzy:` matches for a row: the name as stored for `case:` and
 /// ASCII names, otherwise its copy in `folded` (the table's folded names).
@@ -984,6 +1093,9 @@ fn fuzzy_bits(
 #[derive(Default)]
 pub(crate) struct FuzzyMemo {
     cache: Mutex<FuzzyCache>,
+    /// Per folder: depth and whether in a noise folder (see `Signals`),
+    /// built on the first relevance query.
+    folders: std::sync::OnceLock<FolderSignals>,
 }
 impl Clone for FuzzyMemo {
     fn clone(&self) -> Self {
@@ -1512,8 +1624,73 @@ fn scan(
     Ok(())
 }
 
+/// Runs `work` over `0..count` in chunks that up to `scan_threads()` threads
+/// claim in turn, and gathers what it returns. Only the calling thread runs
+/// `cancel` (it need not be `Sync`); the others see a stop flag it raises.
+/// Work on one chunk of rows, given a "should I stop?" check.
+type ChunkWork<'a, T> =
+    dyn Fn(std::ops::Range<usize>, &dyn Fn() -> bool) -> Result<Vec<T>> + Sync + 'a;
+fn parallel_chunks<T: Send>(
+    count: usize,
+    chunk: usize,
+    cancel: &dyn Fn() -> bool,
+    work: &ChunkWork<'_, T>,
+) -> Result<Vec<T>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    // No rows, no chunks: `work` may assume its range is not empty.
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let threads = scan_threads().clamp(1, count.div_ceil(chunk).max(1));
+    if threads == 1 {
+        return work(0..count, cancel);
+    }
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let run = |cancel: &dyn Fn() -> bool| -> Result<Vec<T>> {
+        let stopping = || {
+            let now = stop.load(Relaxed) || cancel();
+            if now {
+                stop.store(true, Relaxed);
+            }
+            now
+        };
+        let mut out = Vec::new();
+        while !stop.load(Relaxed) {
+            let start = next.fetch_add(chunk, Relaxed);
+            if start >= count {
+                break;
+            }
+            match work(start..count.min(start + chunk), &stopping) {
+                Ok(found) => out.extend(found),
+                Err(e) => {
+                    stop.store(true, Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    };
+    std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads).map(|_| s.spawn(|| run(&|| false))).collect();
+        let mut out = run(cancel);
+        for other in others {
+            let theirs = other.join().expect("scan thread panicked");
+            out = match (out, theirs) {
+                (Ok(mut a), Ok(b)) => {
+                    a.extend(b);
+                    Ok(a)
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+        }
+        out
+    })
+}
+
 /// Rows whose name contains `needle`: one pass over the shared names buffer
-/// and, unless `case:`, one over the folded names of non-ASCII rows.
+/// (in parallel slices of rows, whose names lie back to back) and, unless
+/// `case:`, one over the folded names of non-ASCII rows.
 fn name_hits(
     table: &Table,
     needle: &Needle,
@@ -1523,18 +1700,32 @@ fn name_hits(
 ) -> Result<Bits> {
     let (names, _, rows) = table.parts();
     let mut bits = Bits::zeros(rows.len());
-    scan(
-        names,
-        rows.len(),
-        |i| {
-            let (offset, len) = rows[i].name_range();
-            (offset as usize, offset as usize + len as usize)
-        },
-        needle.bytes(case),
-        case,
-        cancel,
-        |i| bits.set(i),
-    )?;
+    let range = |i: usize| {
+        let (offset, len) = rows[i].name_range();
+        (offset as usize, offset as usize + len as usize)
+    };
+    let found = parallel_chunks(rows.len(), 1 << 16, cancel, &|chunk, cancel| {
+        // This slice of rows owns one slice of the buffer.
+        let (base, _) = range(chunk.start);
+        let (_, end) = range(chunk.end - 1);
+        let mut hits = Vec::new();
+        scan(
+            &names[base..end],
+            chunk.len(),
+            |i| {
+                let (start, stop) = range(chunk.start + i);
+                (start - base, stop - base)
+            },
+            needle.bytes(case),
+            case,
+            cancel,
+            |i| hits.push(chunk.start + i),
+        )?;
+        Ok(hits)
+    })?;
+    for i in found {
+        bits.set(i);
+    }
     if !case {
         let folded = table.folded();
         scan(
@@ -1762,6 +1953,85 @@ impl Query {
         out.retain(|t| !t.is_empty());
         out
     }
+    /// Byte ranges of `name` that the query matched, sorted and merged, for
+    /// highlighting: plain words wherever they occur (ignoring case and
+    /// accents, as the search does) and the letters a `fuzzy:` term matched.
+    /// Matching is done on the folded name and mapped back. A `fuzzy:` term
+    /// with non-ASCII letters is not highlighted.
+    pub fn name_ranges(&self, name: &str) -> Vec<(u32, u32)> {
+        /// Marks the whole character of `name` that starts at byte `start`.
+        fn mark(marks: &mut [bool], name: &str, start: usize) {
+            if !name.is_char_boundary(start) || start >= name.len() {
+                return;
+            }
+            let end = name[start..]
+                .char_indices()
+                .nth(1)
+                .map_or(name.len(), |(i, _)| start + i);
+            marks[start..end].iter_mut().for_each(|m| *m = true);
+        }
+        let (folded, offsets) = crate::fold::fold_with_offsets(name);
+        let mut marks = vec![false; name.len()];
+        // A folded byte maps back to the character it came from.
+        let unfold = |at: usize| offsets.get(at).copied();
+        for term in self.highlight_terms() {
+            for hit in memchr::memmem::find_iter(&folded, &term) {
+                for at in (hit..hit + term.len()).filter_map(unfold) {
+                    mark(&mut marks, name, at);
+                }
+            }
+        }
+        let mut terms = Vec::new();
+        self.0.fuzzy_terms(&mut terms);
+        for (needle, case) in terms {
+            if !needle.bytes(case).is_ascii() {
+                continue;
+            }
+            // A word the name contains as typed is shown where it occurs,
+            // not as letters scattered over the name.
+            let haystack = if case { name.as_bytes() } else { &folded };
+            let word = needle.bytes(case);
+            let mut whole = false;
+            for hit in memchr::memmem::find_iter(haystack, word) {
+                whole = true;
+                for at in hit..hit + word.len() {
+                    if let Some(start) = if case { Some(at) } else { unfold(at) } {
+                        mark(&mut marks, name, start);
+                    }
+                }
+            }
+            if whole {
+                continue;
+            }
+            let mut matcher = fuzzy_matcher(needle, case);
+            // `case:` compares the name as written; positions in it are its own.
+            let text = if case { name.as_bytes() } else { &folded };
+            let Ok(text) = std::str::from_utf8(text) else {
+                continue;
+            };
+            if let Some(found) = matcher.match_one_indices(text, 0) {
+                for at in found.indices {
+                    let at = at as usize;
+                    if let Some(start) = if case { Some(at) } else { unfold(at) } {
+                        mark(&mut marks, name, start);
+                    }
+                }
+            }
+        }
+        let mut ranges = Vec::new();
+        let mut start = None;
+        for (i, &m) in marks.iter().chain([&false]).enumerate() {
+            match (m, start) {
+                (true, None) => start = Some(i),
+                (false, Some(s)) => {
+                    ranges.push((s as u32, i as u32));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        ranges
+    }
     pub fn parse(input: &str) -> Result<Self> {
         if input.len() > 4096 {
             bail!("Query exceeds 4096 bytes");
@@ -1844,6 +2114,16 @@ pub struct SearchRequest {
     pub descending: bool,
     pub limit: usize,
     pub offset: usize,
+    /// Echoed in the response, so a client can drop answers to stale queries.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// Also return each result's score, matched ranges and MIME type.
+    #[serde(default)]
+    pub details: bool,
+    /// Over the socket: a newer request in the same session stops this one
+    /// if it is still running (one session per search box, say).
+    #[serde(default)]
+    pub session: Option<String>,
 }
 impl Default for SearchRequest {
     fn default() -> Self {
@@ -1853,15 +2133,36 @@ impl Default for SearchRequest {
             descending: false,
             limit: 1000,
             offset: 0,
+            id: None,
+            details: false,
+            session: None,
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// What a client may show next to a result (`SearchRequest::details`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detail {
+    /// The relevance score (`Sort::Relevance` orders by it): fuzzy match
+    /// plus path signals. Higher is better; it can be negative.
+    pub score: i64,
+    /// Byte ranges of the name that the query matched, as `[start, end)`.
+    pub ranges: Vec<(u32, u32)>,
+    /// From the system's MIME database, by name; `inode/directory` for folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub entries: Vec<Entry>,
     pub total: usize,
     pub generation: u64,
     pub elapsed_ms: f64,
+    /// The request's `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// One per entry, when the request asked for `details`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<Detail>,
 }
 pub fn search(
     snapshot: &Snapshot,
@@ -1937,6 +2238,24 @@ pub fn search(
                         scored[k].0 += i64::from(score);
                     }
                 }
+                let now = match snapshot.scanned_at {
+                    0 => crate::index::now() as i64,
+                    at => at as i64,
+                };
+                let signals = Signals::new(table, now);
+                // Large hit sets (short queries) are scored on all threads.
+                let part = scored.len().div_ceil(scan_threads()).max(1 << 14);
+                std::thread::scope(|s| {
+                    for chunk in scored.chunks_mut(part) {
+                        let signals = &signals;
+                        s.spawn(move || {
+                            for (score, row) in chunk {
+                                let row = *row as usize;
+                                *score += signals.of(table, row);
+                            }
+                        });
+                    }
+                });
                 let compare = |a: &(i64, u32), b: &(i64, u32)| {
                     let order =
                         b.0.cmp(&a.0)
@@ -2053,12 +2372,63 @@ pub fn search(
             }
         }
     };
+    let details = if request.details {
+        details(&query, snapshot, table, &page)
+    } else {
+        Vec::new()
+    };
     Ok(SearchResponse {
         entries: page.into_iter().map(|i| table.entry(i as usize)).collect(),
         total,
         generation: snapshot.generation,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
+        id: request.id,
+        details,
     })
+}
+
+/// The score, matched ranges and MIME type of each row of a page; the score
+/// is what `Sort::Relevance` orders by.
+fn details(
+    query: &Query,
+    snapshot: &Snapshot,
+    table: &Table,
+    page: &[u32],
+) -> Vec<Detail> {
+    let mut terms = Vec::new();
+    query.0.fuzzy_terms(&mut terms);
+    let mut matchers: Vec<_> = terms
+        .iter()
+        .map(|&(needle, case)| (fuzzy_matcher(needle, case), case))
+        .collect();
+    let now = match snapshot.scanned_at {
+        0 => crate::index::now() as i64,
+        at => at as i64,
+    };
+    let signals = Signals::new(table, now);
+    page.iter()
+        .map(|&row| {
+            let row = row as usize;
+            let name = table.name(row);
+            let fuzzy: i64 = matchers
+                .iter_mut()
+                .filter_map(|(m, case)| fuzzy_score(m, &fuzzy_text(name, *case)))
+                .map(i64::from)
+                .sum();
+            let mime = match table.row(row).kind {
+                Kind::Folder => Some("inode/directory".to_owned()),
+                Kind::Link => Some("inode/symlink".to_owned()),
+                _ => crate::mime::by_name(name).map(str::to_owned),
+            };
+            Detail {
+                score: fuzzy + signals.of(table, row),
+                // Ranges are byte offsets, so only for names that are text.
+                ranges: std::str::from_utf8(name)
+                    .map_or_else(|_| Vec::new(), |n| query.name_ranges(n)),
+                mime,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2180,6 +2550,146 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parallel_exact_scan_matches_each_entry_across_chunks() {
+        // Over three 65,536-row chunks; names vary so hits fall at chunk
+        // edges too, and some are accented (the folded pass).
+        let words = ["Readme.md", "notes", "readme-old.txt", "Café-readme", "zz"];
+        let entries = (0..200_000)
+            .map(|i| {
+                let path = format!("/d/{}/{}{i}", i % 113, words[i % words.len()]);
+                Entry::new(path.into_bytes(), Kind::File, 1, 1)
+            })
+            .collect();
+        let table = Table::from_entries(entries);
+        let mut query = Query::parse("readme").unwrap();
+        query.0.prepare(&table);
+        let bits = query.0.eval(&table, &|| false).unwrap();
+        // The bitset scan against the per-entry matcher, row by row.
+        let want: Vec<usize> = (0..table.len())
+            .filter(|&i| query.matches(&table.entry(i)))
+            .collect();
+        let got: Vec<usize> = bits.ones_iter().collect();
+        assert_eq!(got.len(), 120_000);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn match_ranges_cover_words_and_fuzzy_letters() {
+        let ranges = |q: &str, name: &str| Query::parse(q).unwrap().name_ranges(name);
+        // A plain word, ignoring case.
+        assert_eq!(ranges("notes", "Learning-Notes.md"), [(9, 14)]);
+        // A plain word on an accented name covers whole characters.
+        assert_eq!(ranges("stiinta", "Știință.txt"), [(0, 10)]);
+        // Fuzzy letters land on the characters they matched, in order.
+        let name = "learning-notes.md";
+        let got = ranges("fuzzy:lnts", name);
+        let letters: String = got
+            .iter()
+            .map(|&(s, e)| &name[s as usize..e as usize])
+            .collect();
+        assert_eq!(letters, "lnts");
+        // Accented: `s` and `t` of `stnt` map back onto Ș and ț (2 bytes each).
+        let name = "Știință";
+        let got = ranges("fuzzy:stnt", name);
+        let picked: String = got
+            .iter()
+            .map(|&(s, e)| &name[s as usize..e as usize])
+            .collect();
+        assert_eq!(picked.chars().count(), 4, "{got:?}");
+        assert!(
+            got.iter()
+                .all(|&(s, e)| name.is_char_boundary(s as usize)
+                    && name.is_char_boundary(e as usize))
+        );
+        // Nothing matched, nothing marked.
+        assert!(ranges("zzz", "notes.md").is_empty());
+    }
+
+    #[test]
+    fn details_come_only_when_asked_with_the_id() {
+        let entries = vec![
+            Entry::new(b"/r/docs".to_vec(), Kind::Folder, 0, 1),
+            Entry::new(b"/r/docs/notes.md".to_vec(), Kind::File, 1, 1),
+        ];
+        let snapshot = Snapshot {
+            entries: Table::from_entries(entries).into(),
+            ..Default::default()
+        };
+        let mut request = SearchRequest {
+            query: "o".into(),
+            id: Some(41),
+            ..Default::default()
+        };
+        let plain = search(&snapshot, &request, None).unwrap();
+        assert_eq!(plain.id, Some(41));
+        assert!(plain.details.is_empty());
+        request.details = true;
+        let rich = search(&snapshot, &request, None).unwrap();
+        assert_eq!(rich.details.len(), rich.entries.len());
+        let folder = rich
+            .entries
+            .iter()
+            .position(|e| e.name() == b"docs")
+            .unwrap();
+        assert_eq!(
+            rich.details[folder].mime.as_deref(),
+            Some("inode/directory")
+        );
+        assert_eq!(rich.details[folder].ranges, [(1, 2)]);
+    }
+
+    #[test]
+    fn relevance_prefers_shallow_recent_and_clean_paths() {
+        let now = 1_800_000_000;
+        let entry = |path: &str, age_days: i64| {
+            Entry::new(
+                path.as_bytes().to_vec(),
+                Kind::File,
+                1,
+                now - age_days * 86_400,
+            )
+        };
+        // The same name everywhere, so the fuzzy scores are equal.
+        let entries = vec![
+            entry("/r/a/b/c/d/notes.md", 400),
+            entry("/r/notes.md", 400),
+            entry("/r/x/notes.md", 1),
+            entry("/r/x/node_modules/pkg/notes.md", 1),
+            entry("/r/.Trash-1000/files/notes.md", 1),
+        ];
+        let snapshot = Snapshot {
+            entries: Table::from_entries(entries).into(),
+            scanned_at: now as u64,
+            ..Default::default()
+        };
+        let paths = |query: &str| -> Vec<String> {
+            let request = SearchRequest {
+                query: query.into(),
+                sort: Sort::Relevance,
+                ..Default::default()
+            };
+            search(&snapshot, &request, None)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|e| e.display_path())
+                .collect()
+        };
+        let expected = [
+            // Recent, two folders down (+29 - 6) beats old in one (-3).
+            "/r/x/notes.md",
+            "/r/notes.md",
+            "/r/a/b/c/d/notes.md",
+            // Inside a noise folder: last, however recent.
+            "/r/.Trash-1000/files/notes.md",
+            "/r/x/node_modules/pkg/notes.md",
+        ];
+        assert_eq!(paths("fuzzy:notes"), expected);
+        // Without fuzzy terms, relevance is the signals alone.
+        assert_eq!(paths("notes"), expected);
     }
 
     #[test]

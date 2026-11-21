@@ -52,6 +52,23 @@ fn cli_and_daemon_end_to_end() {
         .output()
         .unwrap();
     assert!(output.status.success());
+    // fzf-style exit codes: 1 when nothing matches, 2 on an error; and
+    // --fuzzy turns plain words into fuzzy terms.
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .arg("--data-dir")
+            .arg(&cache)
+            .arg("search")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run(&["no-such-name"]).status.code(), Some(1));
+    assert_eq!(run(&["\"unclosed"]).status.code(), Some(2));
+    assert_eq!(run(&["invc"]).status.code(), Some(1));
+    let fuzzy = run(&["--fuzzy", "--threads", "1", "invc"]);
+    assert_eq!(fuzzy.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&fuzzy.stdout).contains("invoice.pdf"));
     let records = amalgam_search::efu::read(&output.stdout, &root).unwrap();
     assert_eq!(
         records.len(),
