@@ -1,0 +1,16 @@
+[Unit]
+Description=Amalgam Search change helper (socket)
+Documentation=file:///usr/local/share/doc/amalgam-search/README.md
+
+[Socket]
+ListenStream=/run/amalgam-search-changes.sock
+# One short-lived helper per connection: it answers once and exits, so
+# nothing stays running as root.
+Accept=yes
+# The helper decides who may ask (the kernel-reported uid, SO_PEERCRED,
+# against /etc/amalgam-search/changes.conf), so the socket can be reachable.
+SocketMode=0666
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

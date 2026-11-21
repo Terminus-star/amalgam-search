@@ -2,6 +2,7 @@ pub use crate::table::{Builder, Table, path_cmp};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -626,6 +627,31 @@ pub fn quick_scan(
     progress: &dyn Fn(usize),
     watch: WatchHook,
 ) -> Result<Option<Snapshot>> {
+    let none = HashMap::new();
+    quick_scan_with(config, data_dir, previous, &none, cancel, progress, watch)
+}
+
+/// What the kernel already reported changed under a root (`crate::changes`),
+/// so the start-up check need not look for itself.
+pub enum Known {
+    /// btrfs: the folders whose entries may have changed, sorted by bytes.
+    /// Folders with none of these at or below them are kept as saved
+    /// without a `stat`.
+    Folders(Vec<Vec<u8>>),
+    /// NTFS: every name on the volume, from its master file table.
+    Records(Vec<crate::changes::FileRecord>),
+}
+
+/// [`quick_scan`], taking the roots in `known` from what the kernel reported.
+pub fn quick_scan_with(
+    config: &crate::config::IndexConfig,
+    data_dir: &Path,
+    previous: &Snapshot,
+    known: &HashMap<PathBuf, Known>,
+    cancel: &dyn Fn() -> bool,
+    progress: &dyn Fn(usize),
+    watch: WatchHook,
+) -> Result<Option<Snapshot>> {
     let rules = crate::config::PatternRules::new(config)?;
     let table = &previous.entries;
     let mut builder = Builder::with_capacity(table.len());
@@ -647,6 +673,21 @@ pub fn quick_scan(
             count: &mut error_count,
             visited: &mut visited,
         };
+        if let Some(Known::Records(records)) = known.get(&root) {
+            if !from_records(
+                data_dir,
+                &rules,
+                &root,
+                records,
+                table,
+                &mut builder,
+                &mut log,
+                cancel,
+            )? {
+                return Ok(None);
+            }
+            continue;
+        }
         if !root_config.recursive
             || !indexed
             || root_config.list.is_some()
@@ -679,6 +720,10 @@ pub fn quick_scan(
             changed_after: previous.saved_at as i64 - 2,
             root: &root,
             monitor: root_config.monitor,
+            changed: match known.get(&root) {
+                Some(Known::Folders(folders)) => Some(folders),
+                _ => None,
+            },
             builder: &mut builder,
             kept: &mut kept,
             log,
@@ -720,6 +765,8 @@ struct Quick<'a, 'b> {
     changed_after: i64,
     root: &'a Path,
     monitor: bool,
+    /// Set when the kernel reported which folders changed ([`Known::Folders`]).
+    changed: Option<&'a [Vec<u8>]>,
     builder: &'a mut Builder,
     /// Rows copied unchanged: (old start, old end, new start).
     kept: &'a mut Vec<(usize, usize, usize)>,
@@ -741,6 +788,27 @@ impl Quick<'_, '_> {
             (self.progress)(*self.log.visited);
         }
         !(self.cancel)()
+    }
+    /// The folder at `row` keeps its saved entries; its subfolders are
+    /// checked in turn.
+    fn keep(&mut self, row: usize, end: usize) -> Result<bool> {
+        let (mut i, mut run) = (row + 1, row);
+        while i < end {
+            if self.table.row(i).kind != Kind::Folder {
+                i += 1;
+                continue;
+            }
+            self.copy(run, i);
+            let child = self.table.path(i);
+            let child_end = self.table.subtree_end(i, &child);
+            let child = PathBuf::from(std::ffi::OsString::from_vec(child));
+            if !self.folder(&child, i, child_end)? {
+                return Ok(false);
+            }
+            (i, run) = (child_end, child_end);
+        }
+        self.copy(run, end);
+        Ok(true)
     }
     /// A path that is new, or no longer a folder: walked in full.
     fn walk(&mut self, path: &Path) -> Result<bool> {
@@ -768,6 +836,21 @@ impl Quick<'_, '_> {
         {
             watch(path);
         }
+        if let Some(changed) = self.changed {
+            let bytes = path.as_os_str().as_bytes();
+            if !touches(changed, bytes) {
+                // Nothing at or below changed: as saved, without a look.
+                self.copy(row, end);
+                return Ok(true);
+            }
+            if changed
+                .binary_search_by(|c| c.as_slice().cmp(bytes))
+                .is_err()
+            {
+                // Unchanged itself; something below it did.
+                return self.keep(row, end);
+            }
+        }
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -784,28 +867,12 @@ impl Quick<'_, '_> {
         if !meta.is_dir() {
             return self.walk(path);
         }
-        let unchanged =
-            meta.mtime() == self.table.row(row).modified && meta.mtime() < self.changed_after;
+        // The kernel said this folder changed: read it, whatever its date.
+        let unchanged = self.changed.is_none()
+            && i64::from(crate::table::pack_date(meta.mtime())) == self.table.row(row).modified
+            && meta.mtime() < self.changed_after;
         if unchanged {
-            // The folder's own entries are as saved; its subfolders are
-            // checked in turn.
-            let (mut i, mut run) = (row + 1, row);
-            while i < end {
-                if self.table.row(i).kind != Kind::Folder {
-                    i += 1;
-                    continue;
-                }
-                self.copy(run, i);
-                let child = self.table.path(i);
-                let child_end = self.table.subtree_end(i, &child);
-                let child = PathBuf::from(std::ffi::OsString::from_vec(child));
-                if !self.folder(&child, i, child_end)? {
-                    return Ok(false);
-                }
-                (i, run) = (child_end, child_end);
-            }
-            self.copy(run, end);
-            return Ok(true);
+            return self.keep(row, end);
         }
         if self.rules.index_folder(path, self.root) {
             self.builder.push_with(
@@ -884,4 +951,177 @@ impl Quick<'_, '_> {
         }
         Ok(true)
     }
+}
+
+/// Whether `folder` or anything below it is in `changed` (sorted by bytes).
+fn touches(changed: &[Vec<u8>], folder: &[u8]) -> bool {
+    let at = changed.partition_point(|c| c.as_slice() < folder);
+    if changed.get(at).is_some_and(|c| c == folder) {
+        return true;
+    }
+    let mut below = folder.to_vec();
+    if !below.ends_with(b"/") {
+        below.push(b'/');
+    }
+    let at = changed.partition_point(|c| c.as_slice() < below.as_slice());
+    changed.get(at).is_some_and(|c| c.starts_with(&below))
+}
+
+/// A folder's name list in short: how many names and a hash of them all,
+/// the same whatever their order.
+fn names_hash(group: &mut (u32, u64), name: &[u8]) {
+    let hash = name.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    group.0 += 1;
+    group.1 ^= hash;
+}
+/// `path` split at its last `/` into folder and name.
+fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(0) => (b"/", &path[1..]),
+        Some(at) => (&path[..at], &path[at + 1..]),
+        None => (b"", path),
+    }
+}
+
+/// The entries of the NTFS root `root` built from its master file table,
+/// through the same rules a walk applies. The MFT can hold names that Linux
+/// does not list (a folder whose own index is damaged); to match Linux, a
+/// folder whose names differ from the saved index is listed once with
+/// `readdir`, and names missing there are dropped with everything under
+/// them. After the first time, that is only the folders that changed.
+/// Returns false, having added nothing usable, when `cancel` stops it.
+#[allow(clippy::too_many_arguments)] // the scan's inputs, for one root, plus cancel
+fn from_records(
+    data_dir: &Path,
+    rules: &crate::config::PatternRules,
+    root: &Path,
+    records: &[crate::changes::FileRecord],
+    previous: &Table,
+    builder: &mut Builder,
+    log: &mut ScanLog,
+    cancel: &dyn Fn() -> bool,
+) -> Result<bool> {
+    // How many records pass between looks at `cancel` (a few milliseconds).
+    const EVERY: usize = 1 << 16;
+    let root_bytes = root.as_os_str().as_bytes();
+    // The helper sends the names in path order (a folder, then what it
+    // holds), so there is nothing to sort: sorting two million paths took
+    // 6 to 8 seconds.
+    let order = crate::changes::ntfs::paths_in_order(records, root_bytes);
+    debug_assert!(
+        order.windows(2).all(|w| path_cmp(&w[0].0, &w[1].0).is_lt()),
+        "ams-changes records are not in path order"
+    );
+    let meta = fs::symlink_metadata(root)?;
+    if rules.index_folder(root, root) {
+        builder.push_with(
+            root_bytes,
+            Kind::Folder,
+            meta.len(),
+            meta.mtime(),
+            created_of(&meta),
+        );
+    }
+    // What the rules keep, in path order. A folder the rules do not enter
+    // is skipped with its contents.
+    let mut kept: Vec<(Vec<u8>, usize, Kind)> = Vec::new();
+    let mut skipped: Option<Vec<u8>> = None;
+    for (n, (path, i)) in order.into_iter().enumerate() {
+        if n % EVERY == 0 && cancel() {
+            return Ok(false);
+        }
+        if skipped
+            .as_ref()
+            .is_some_and(|s| crate::table::within(&path, s))
+        {
+            continue;
+        }
+        skipped = None;
+        *log.visited += 1;
+        let record = &records[i];
+        let p = Path::new(std::ffi::OsStr::from_bytes(&path));
+        if excluded(p, data_dir) || !rules.traverse(p, root) {
+            if record.dir {
+                skipped = Some(path);
+            }
+            continue;
+        }
+        let (kind, keep) = if record.dir {
+            (Kind::Folder, rules.index_folder(p, root))
+        } else {
+            (Kind::File, rules.include_file(p, root))
+        };
+        if keep {
+            kept.push((path, i, kind));
+        }
+    }
+
+    // Each folder's names now and in the saved index.
+    let mut now: HashMap<&[u8], (u32, u64)> = HashMap::new();
+    for (path, _, _) in &kept {
+        let (folder, name) = split_name(path);
+        names_hash(now.entry(folder).or_default(), name);
+    }
+    let start = previous.lower_bound(root_bytes);
+    let mut saved: HashMap<Vec<u8>, (u32, u64)> = HashMap::new();
+    let mut cursor = crate::table::DirCursor::default();
+    for i in start..previous.subtree_end(start, root_bytes) {
+        if let Some(folder) = previous.dir_path_with(&mut cursor, i)
+            && crate::table::within(folder, root_bytes)
+        {
+            if !saved.contains_key(folder) {
+                saved.insert(folder.to_vec(), Default::default());
+            }
+            if let Some(hash) = saved.get_mut(folder) {
+                names_hash(hash, previous.name(i));
+            }
+        }
+    }
+    // What Linux lists in each folder that differs (unreadable: trust the MFT).
+    let mut listed: HashMap<&[u8], HashSet<Vec<u8>>> = HashMap::new();
+    for (folder, names) in &now {
+        if cancel() {
+            return Ok(false);
+        }
+        if saved.get(*folder) != Some(names)
+            && let Ok(entries) = fs::read_dir(std::ffi::OsStr::from_bytes(folder))
+        {
+            let names = entries
+                .filter_map(|e| e.ok().map(|e| e.file_name().into_vec()))
+                .collect();
+            listed.insert(folder, names);
+        }
+    }
+
+    let mut hidden: Option<&[u8]> = None;
+    for (n, (path, i, kind)) in kept.iter().enumerate() {
+        if n % EVERY == 0 && cancel() {
+            return Ok(false);
+        }
+        if hidden.is_some_and(|h| crate::table::within(path, h)) {
+            continue;
+        }
+        hidden = None;
+        let (folder, name) = split_name(path);
+        if listed
+            .get(folder)
+            .is_some_and(|names| !names.contains(name))
+        {
+            if *kind == Kind::Folder {
+                hidden = Some(path);
+            }
+            continue;
+        }
+        let record = &records[*i];
+        if !builder.push_with(path, *kind, record.size, record.modified, record.created) {
+            record_error(
+                log.errors,
+                log.count,
+                format!("{}: name too long to index", String::from_utf8_lossy(path)),
+            );
+        }
+    }
+    Ok(true)
 }

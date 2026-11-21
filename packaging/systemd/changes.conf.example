@@ -1,0 +1,13 @@
+# /etc/amalgam-search/changes.conf: what the root helper `ams-changes` may
+# read, and for whom. Owned by root, mode 0644; the helper reads nothing that
+# is not listed here, whatever a request asks.
+
+# Users (numeric uid, see `id -u`) who may ask.
+uid 1000
+
+# Folders on btrfs whose changed subfolders may be reported.
+btrfs /home
+
+# NTFS mount points, and the device each must be read from. The helper checks
+# that the device really is the filesystem mounted there.
+ntfs /mnt/windows /dev/mapper/windows

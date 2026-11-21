@@ -207,6 +207,9 @@ pub struct IndexConfig {
     /// `ams rescan` ends the wait. With monitoring and schedules off, this
     /// keeps the index dormant: updated once per boot or when asked.
     pub startup_scan_delay_seconds: u64,
+    /// Drop the index from memory after this long without a search, and
+    /// load it back (about 0.2 s) on the next one; 0 keeps it loaded.
+    pub unload_after_idle_seconds: u64,
 }
 impl Default for IndexConfig {
     fn default() -> Self {
@@ -227,6 +230,7 @@ impl Default for IndexConfig {
             event_debounce_ms: 200,
             fallback_rescan_seconds: 1800,
             startup_scan_delay_seconds: 0,
+            unload_after_idle_seconds: 0,
         }
     }
 }
@@ -310,6 +314,9 @@ impl IndexConfig {
         }
         if self.startup_scan_delay_seconds > 86400 {
             bail!("Start-up scan delay must be at most 1 day");
+        }
+        if self.unload_after_idle_seconds > 7 * 86400 {
+            bail!("Idle unload delay must be at most 7 days");
         }
         for (i, root) in self.roots.iter().enumerate() {
             validate_path(&root.path)?;

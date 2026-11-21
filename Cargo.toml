@@ -38,6 +38,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
 fs2 = "0.4"
+# NTFS master file table for the root helper: `ntfs` (MIT OR Apache-2.0)
+# finds the $MFT stream on the device; src/changes/ntfs.rs parses its records.
+ntfs = "0.4"
 # Saved index: zstd (BSD-3-Clause) compresses index.bin; memmap2 (MIT OR
 # Apache-2.0) maps the uncompressed cache next to it.
 zstd = "0.14"
@@ -49,6 +52,11 @@ tempfile = "3"
 [[bin]]
 name = "ams"
 path = "src/main.rs"
+
+# Root helper that reads btrfs and NTFS change data (packaging/systemd).
+[[bin]]
+name = "ams-changes"
+path = "src/bin/ams-changes.rs"
 
 [profile.release]
 lto = "thin"

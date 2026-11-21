@@ -7,11 +7,11 @@ use crate::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -44,6 +44,54 @@ pub struct Status {
 pub struct State {
     pub snapshot: Arc<Snapshot>,
     pub status: Status,
+    /// The index was dropped from memory while idle; `Handle::snapshot`
+    /// loads it back.
+    pub unloaded: bool,
+}
+
+/// Loads the index back from disk after an idle unload: once, however many
+/// searches arrive together, and remembers when the last search was.
+struct Loader {
+    dir: PathBuf,
+    loading: Mutex<()>,
+    last_search: AtomicU64,
+    /// The worker has made its first load: until then the snapshot is the
+    /// empty placeholder, and a search (a client attaching the moment the
+    /// socket appears, a window that just took over) would find nothing.
+    ready: Mutex<bool>,
+    became_ready: Condvar,
+}
+/// Longest a search waits for the first load (the index loads in about
+/// 0.2 s; this only matters if the worker failed before loading).
+const FIRST_LOAD: Duration = Duration::from_secs(10);
+impl Loader {
+    fn set_ready(&self) {
+        *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.became_ready.notify_all();
+    }
+    fn get(&self, state: &Shared) -> Result<Arc<Snapshot>> {
+        {
+            let ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .became_ready
+                .wait_timeout_while(ready, FIRST_LOAD, |ready| !*ready);
+        }
+        {
+            let s = state.read().unwrap();
+            if !s.unloaded {
+                return Ok(s.snapshot.clone());
+            }
+        }
+        let _one = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.read().unwrap().unloaded {
+            return Ok(state.read().unwrap().snapshot.clone());
+        }
+        let snapshot = Arc::new(store::load(&self.dir).context("Reloading the index")?);
+        let mut s = state.write().unwrap();
+        s.snapshot = snapshot.clone();
+        s.unloaded = false;
+        Ok(snapshot)
+    }
 }
 pub type Shared = Arc<RwLock<State>>;
 type Callback = Box<dyn Fn() + Send + Sync>;
@@ -97,8 +145,16 @@ pub struct Handle {
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    loader: Arc<Loader>,
 }
 impl Handle {
+    /// The index to search, loaded back first if it was unloaded while idle.
+    pub fn snapshot(&self) -> Result<Arc<Snapshot>> {
+        self.loader
+            .last_search
+            .store(index::now(), Ordering::Relaxed);
+        self.loader.get(&self.state)
+    }
     fn send(&self, command: Command) -> Result<()> {
         self.commands.send(command).context("Indexer has stopped")?;
         self.wake.unpark();
@@ -184,7 +240,15 @@ impl Runtime {
                 message: "Loading index…".into(),
                 ..Status::default()
             },
+            unloaded: false,
         }));
+        let loader = Arc::new(Loader {
+            dir: dir.clone(),
+            loading: Mutex::new(()),
+            last_search: AtomicU64::new(index::now()),
+            ready: Mutex::new(false),
+            became_ready: Condvar::new(),
+        });
         let settings = Arc::new(RwLock::new(settings));
         let signals = Arc::new(Signals::default());
         let paused = Arc::new(AtomicBool::new(false));
@@ -202,6 +266,7 @@ impl Runtime {
             interrupt: interrupt.clone(),
             rx,
             tx: tx.clone(),
+            loader: loader.clone(),
         };
         let thread = thread::spawn(move || {
             let _lock = lock;
@@ -223,6 +288,7 @@ impl Runtime {
             paused,
             stop,
             interrupt,
+            loader,
         };
         Ok(Self {
             state,
@@ -473,6 +539,7 @@ struct Worker {
     interrupt: Arc<AtomicBool>,
     rx: mpsc::Receiver<Command>,
     tx: mpsc::SyncSender<Command>,
+    loader: Arc<Loader>,
 }
 impl Worker {
     fn run(&mut self) -> Result<()> {
@@ -497,6 +564,9 @@ impl Worker {
             s.status.entries = current.entries.len();
             s.status.generation = current.generation;
         }
+        // Searches waiting for the saved index may go ahead (with an empty
+        // one if it was unreadable or made for other folders).
+        self.loader.set_ready();
         let overflow = Arc::new(AtomicBool::new(false));
         let over = overflow.clone();
         let wake = thread::current();
@@ -574,8 +644,22 @@ impl Worker {
             drop(s);
             signals.notify(state);
         }
+        // Unloaded while idle (`unload_after_idle_seconds`): `current` is then
+        // empty until something needs it, and loaded back from disk.
+        let mut unloaded = false;
+        // Kernel change data (`changes`): which saved index the btrfs
+        // generations belong to, and the generations for the next save.
+        let mut marks = load_marks(dir);
+        let mut fresh_marks = Marks::default();
+        let mut kernel_notes: Vec<String> = Vec::new();
         'run: while !self.stop.load(Ordering::Relaxed) {
-            for command in self.rx.try_iter() {
+            let commands: Vec<Command> = self.rx.try_iter().collect();
+            // A settings change looks at the index, so bring it back first.
+            if unloaded && !commands.is_empty() {
+                current = self.loader.get(state)?;
+                unloaded = false;
+            }
+            for command in commands {
                 match command {
                     Command::Stop => break 'run,
                     Command::Settings(next) => {
@@ -682,6 +766,10 @@ impl Worker {
             }
             if !held && (full || quick || ready) {
                 quick &= !full;
+                if unloaded {
+                    current = self.loader.get(state)?;
+                    unloaded = false;
+                }
                 {
                     let mut s = state.write().unwrap();
                     s.status.scanning = true;
@@ -723,6 +811,24 @@ impl Worker {
                     }
                 };
                 let hook: index::WatchHook = watcher.as_ref().map(|_| &add_watch as &dyn Fn(&Path));
+                // Asked before reading, so nothing that changes meanwhile is
+                // missed next time. A root the helper cannot answer for is
+                // checked by date, as before.
+                kernel_notes.clear();
+                let known = if full || quick {
+                    kernel_changes(
+                        Path::new(crate::changes::SOCKET),
+                        &config,
+                        &current,
+                        &marks,
+                        quick,
+                        &mut fresh_marks,
+                        &mut kernel_notes,
+                        &cancel,
+                    )
+                } else {
+                    HashMap::new()
+                };
                 let next = if full {
                     index::scan_config_watched(
                         &config,
@@ -735,7 +841,9 @@ impl Worker {
                         hook,
                     )?
                 } else if quick {
-                    index::quick_scan(&config, dir, &current, &cancel, &progress, hook)?
+                    index::quick_scan_with(
+                        &config, dir, &current, &known, &cancel, &progress, hook,
+                    )?
                 } else {
                     crate::service::reconcile_watched(
                         &current, &changed, &config, dir, &cancel, &progress, hook,
@@ -786,6 +894,11 @@ impl Worker {
                         signals.notify(state);
                         let result = store::save(dir, &next);
                         unsaved = if result.is_ok() {
+                            marks = Marks {
+                                index_generation: next.generation,
+                                ..std::mem::take(&mut fresh_marks)
+                            };
+                            save_marks(dir, &marks);
                             None
                         } else {
                             Some(Instant::now())
@@ -798,6 +911,7 @@ impl Worker {
                     current = Arc::new(next);
                     let mut s = state.write().unwrap();
                     s.snapshot = current.clone();
+                    s.unloaded = false;
                     s.status.scanning = false;
                     s.status.phase = "idle".into();
                     s.status.entries = current.entries.len();
@@ -807,12 +921,14 @@ impl Worker {
                     s.status.error_count = current.error_count;
                     s.status.offline = index::offline_roots(&config);
                     s.status.message = match persisted {
-                        Ok(()) => if config.paths().is_empty() {
-                            "Add a folder to start indexing"
-                        } else {
-                            "Index is up to date"
+                        Ok(()) if config.paths().is_empty() => {
+                            "Add a folder to start indexing".into()
                         }
-                        .into(),
+                        Ok(()) if kernel_notes.is_empty() => "Index is up to date".into(),
+                        Ok(()) => format!(
+                            "Index is up to date (checked by date: {})",
+                            kernel_notes.join("; ")
+                        ),
                         Err(e) => format!("Index in memory; save failed: {e}"),
                     };
                     drop(s);
@@ -838,7 +954,12 @@ impl Worker {
             }
             if unsaved.is_some_and(|since| since.elapsed() >= SAVE_DELAY) {
                 match store::save(dir, &current) {
-                    Ok(()) => unsaved = None,
+                    Ok(()) => {
+                        unsaved = None;
+                        // Later than the marks, so they still hold for it.
+                        marks.index_generation = current.generation;
+                        save_marks(dir, &marks);
+                    }
                     Err(e) => {
                         unsaved = Some(Instant::now());
                         state.write().unwrap().status.message =
@@ -858,12 +979,46 @@ impl Worker {
             if let Some(since) = unsaved {
                 scheduled = scheduled.min(SAVE_DELAY.saturating_sub(since.elapsed()));
             }
+            // Idle with nothing pending: free the index; the next search or
+            // change loads it back from disk (about 0.2 s).
+            let idle_limit = config.unload_after_idle_seconds;
+            let settled = !unloaded
+                && idle_limit > 0
+                && unsaved.is_none()
+                && dirty.is_none()
+                && changed.is_empty()
+                && !full
+                && !quick;
+            if settled {
+                let last = self.loader.last_search.load(Ordering::Relaxed);
+                let left = (last + idle_limit).saturating_sub(index::now());
+                if left == 0 {
+                    current = Arc::new(Snapshot::default());
+                    let mut s = state.write().unwrap();
+                    s.snapshot = Arc::new(Snapshot::default());
+                    s.unloaded = true;
+                    drop(s);
+                    unloaded = true;
+                    release_memory();
+                } else {
+                    scheduled = scheduled.min(Duration::from_secs(left));
+                }
+            }
             let wait = Duration::from_millis(config.event_debounce_ms).max(update_cost * 10);
-            let delay = dirty
-                .map(|t| wait.saturating_sub(t.elapsed()))
-                .unwrap_or(scheduled)
-                .min(scheduled);
+            let delay = match held_until {
+                // Pending changes wait for the hold too, so do not wake for them.
+                Some(until) => until
+                    .saturating_duration_since(Instant::now())
+                    .min(scheduled),
+                None => dirty
+                    .map(|t| wait.saturating_sub(t.elapsed()))
+                    .unwrap_or(scheduled)
+                    .min(scheduled),
+            };
             thread::park_timeout(delay.max(Duration::from_millis(1)));
+        }
+        if unloaded && !changed.is_empty() {
+            current = self.loader.get(state)?;
         }
         // Changes that arrived just before quitting are applied first, so
         // the saved index does not miss them.
@@ -884,14 +1039,247 @@ impl Worker {
         }
         if unsaved.is_some() {
             store::save(dir, &current)?;
+            marks.index_generation = current.generation;
+            save_marks(dir, &marks);
         }
         Ok(())
     }
 }
 
+/// Each btrfs root's generation when the saved index was last brought up to
+/// date, and which saved index that was (by its generation number). Kept
+/// next to the index as `kernel-marks.json`.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Marks {
+    index_generation: u64,
+    btrfs: BTreeMap<PathBuf, u64>,
+    ntfs: BTreeMap<PathBuf, WriteMark>,
+}
+
+/// Whether anything was written to a volume since the mark, without reading
+/// it: the kernel counts the sectors written to each block device
+/// (`/sys/dev/block/MAJ:MIN/stat`, field 7), whoever writes, and nothing on an
+/// NTFS disk records Linux's writes. The counter restarts at boot, hence the
+/// boot id and the device's sequence number.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WriteMark {
+    boot_id: String,
+    diskseq: u64,
+    sectors_written: u64,
+}
+/// The write mark of the volume mounted at `mount`, after its cached writes
+/// reach the device (`syncfs`), or None where the counters cannot be read.
+fn write_mark(mount: &Path) -> Option<WriteMark> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::fs::File::open(mount).ok()?;
+    // SAFETY: `dir` is an open descriptor.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } < 0 {
+        return None;
+    }
+    let dev = dir.metadata().ok()?.dev();
+    // glibc's encoding of dev_t.
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let sys = format!("/sys/dev/block/{major}:{minor}");
+    let read = |file: &str| std::fs::read_to_string(format!("{sys}/{file}")).ok();
+    Some(WriteMark {
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .to_owned(),
+        diskseq: read("diskseq")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0),
+        sectors_written: sectors_written(&read("stat")?)?,
+    })
+}
+/// Field 7 of a block device's `stat` file.
+fn sectors_written(stat: &str) -> Option<u64> {
+    stat.split_whitespace().nth(6)?.parse().ok()
+}
+const MARKS: &str = "kernel-marks.json";
+fn load_marks(dir: &Path) -> Marks {
+    std::fs::read(dir.join(MARKS))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+/// Losing the marks only costs one check by date, so a failure is ignored.
+fn save_marks(dir: &Path, marks: &Marks) {
+    if let Ok(json) = serde_json::to_vec(marks) {
+        let _ = crate::config::atomic_write(&dir.join(MARKS), &json);
+    }
+}
+
+const BTRFS_MAGIC: i64 = 0x9123_683E;
+const NTFS_MAGIC: i64 = 0x5346_544E;
+fn filesystem_type(path: &Path) -> Option<i64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: an all-zero statfs is valid, and the kernel fills it in.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid C string and `stat` is writable.
+    (unsafe { libc::statfs(path.as_ptr(), &mut stat) } == 0).then_some(stat.f_type as i64)
+}
+
+/// What the kernel reports for each root since the saved index, for
+/// `index::quick_scan_with`: an NTFS volume nothing was written to is kept as
+/// saved, other changes come from the root helper (`ams-changes`). With
+/// `apply` false (a full walk) only the marks for the next start are taken
+/// (into `fresh`). A root missing here is checked by date; why goes to
+/// `notes`. Without the helper installed it is not asked. `cancel` stops the
+/// wait for the helper's answer (a quit, a pause).
+#[allow(clippy::too_many_arguments)] // the check's inputs and outputs, plus cancel
+fn kernel_changes(
+    socket: &Path,
+    config: &IndexConfig,
+    current: &Snapshot,
+    marks: &Marks,
+    apply: bool,
+    fresh: &mut Marks,
+    notes: &mut Vec<String>,
+    cancel: &dyn Fn() -> bool,
+) -> HashMap<PathBuf, index::Known> {
+    use crate::changes::{Answer, Request};
+    // Stopping (quit, SIGTERM, a pause) gives up waiting for the helper.
+    let ask = |socket: &Path, request: &Request| crate::changes::ask_until(socket, request, cancel);
+    let mut known = HashMap::new();
+    *fresh = Marks::default();
+    let helper = socket.exists();
+    let valid = marks.index_generation == current.generation;
+    for root in config
+        .roots
+        .iter()
+        .filter(|r| r.enabled && r.recursive && r.list.is_none())
+    {
+        let path = root.path.path();
+        let kind = filesystem_type(&path);
+        if kind == Some(NTFS_MAGIC)
+            && let Some(mark) = write_mark(&path)
+        {
+            // Taken before anything is read, like a btrfs generation.
+            let untouched = valid && marks.ntfs.get(&path) == Some(&mark);
+            fresh.ntfs.insert(path.clone(), mark);
+            if apply && untouched {
+                // Nothing at or below the root changed: kept as saved.
+                known.insert(path, index::Known::Folders(Vec::new()));
+                continue;
+            }
+        }
+        if !helper {
+            continue;
+        }
+        let answer = match kind {
+            Some(BTRFS_MAGIC) => {
+                // Without a mark for this index, ask only for the generation.
+                let since = valid.then(|| marks.btrfs.get(&path).copied()).flatten();
+                let request = Request::Btrfs {
+                    folder: path.clone(),
+                    since: since.filter(|_| apply).unwrap_or(u64::MAX),
+                };
+                ask(socket, &request).map(|answer| match answer {
+                    Answer::Folders {
+                        generation,
+                        mut folders,
+                    } => {
+                        fresh.btrfs.insert(path.clone(), generation);
+                        // A generation that went back: the filesystem was
+                        // recreated or restored, so its changes are unknown.
+                        if !since.is_some_and(|s| apply && generation >= s) {
+                            return None;
+                        }
+                        folders.sort();
+                        Some(index::Known::Folders(folders))
+                    }
+                    Answer::Records(_) => None,
+                })
+            }
+            Some(NTFS_MAGIC) if apply => ask(
+                socket,
+                &Request::Ntfs {
+                    mount: path.clone(),
+                },
+            )
+            .and_then(|answer| match answer {
+                // A volume always has files; none means the read went wrong
+                // (a misread $MFT length), and trusting it would empty the root.
+                Answer::Records(records) if records.is_empty() => {
+                    anyhow::bail!("the helper read no files from the volume")
+                }
+                Answer::Records(records) => Ok(Some(index::Known::Records(records))),
+                Answer::Folders { .. } => Ok(None),
+            }),
+            _ => continue,
+        };
+        match answer {
+            Ok(Some(k)) => {
+                known.insert(path, k);
+            }
+            Ok(None) => {}
+            Err(e) => notes.push(format!("{}: {e:#}", path.display())),
+        }
+    }
+    known
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kernel_marks_round_trip_and_no_helper_means_no_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_marks(dir.path()), Marks::default());
+        let marks = Marks {
+            index_generation: 7,
+            btrfs: BTreeMap::from([(PathBuf::from("/home/u"), 564_607)]),
+            ntfs: BTreeMap::from([(
+                PathBuf::from("/mnt/w"),
+                WriteMark {
+                    boot_id: "b".into(),
+                    diskseq: 6,
+                    sectors_written: 25_004_911,
+                },
+            )]),
+        };
+        save_marks(dir.path(), &marks);
+        assert_eq!(load_marks(dir.path()), marks);
+        // Without the helper's socket every root is checked by date.
+        let config = IndexConfig::from_roots(&[dir.path().to_path_buf()]);
+        let (mut fresh, mut notes) = (
+            Marks {
+                index_generation: 9,
+                ..Marks::default()
+            },
+            Vec::new(),
+        );
+        let known = kernel_changes(
+            &dir.path().join("no-such.sock"),
+            &config,
+            &Snapshot::default(),
+            &marks,
+            true,
+            &mut fresh,
+            &mut notes,
+            &|| false,
+        );
+        assert!(known.is_empty() && fresh == Marks::default() && notes.is_empty());
+        // Marks saved before NTFS marks existed still load.
+        std::fs::write(
+            dir.path().join(MARKS),
+            br#"{"index_generation":3,"btrfs":{"/home/u":5}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_marks(dir.path()).index_generation, 3);
+    }
+    #[test]
+    fn sectors_written_is_field_seven_of_a_block_stat() {
+        let stat = " 3969228        0 148207232  1197275   124343        0 25004911  8921866 \
+                    0   294452 10119141        0        0        0        0        0        0";
+        assert_eq!(sectors_written(stat), Some(25_004_911));
+        assert_eq!(sectors_written("1 2 3"), None);
+    }
     #[test]
     fn start_up_check_waits_until_the_delay_after_boot() {
         let s = Duration::from_secs;

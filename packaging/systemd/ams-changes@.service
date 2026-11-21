@@ -1,0 +1,50 @@
+[Unit]
+Description=Amalgam Search change helper (one request)
+Documentation=file:///usr/local/share/doc/amalgam-search/README.md
+
+[Service]
+# Root-owned path only: a binary you can replace must never run as root.
+ExecStart=/usr/local/libexec/ams-changes
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# A request takes seconds; anything longer is stuck.
+RuntimeMaxSec=300
+MemoryMax=2G
+UMask=0077
+
+# Privileges: btrfs tree search and inode lookup need CAP_SYS_ADMIN; reading
+# folders such as your 0700 home needs CAP_DAC_READ_SEARCH. Nothing else.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+
+# Filesystem: everything read-only; only the allowlisted NTFS device readable.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/mapper/windows r
+
+# No network, no other address families, no new namespaces.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+# No other processes in /proc, and none of its system-wide files.
+ProtectProc=invisible
+ProcSubset=pid
+
+# The kernel and the rest of the system stay out of reach.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources

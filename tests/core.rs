@@ -463,6 +463,136 @@ fn relative_root_and_pseudo_filesystems() {
 }
 
 #[test]
+fn startup_check_from_kernel_reported_folders() {
+    use std::collections::HashMap;
+    use std::time::{Duration, SystemTime};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let dir = temp.path().join("cache");
+    fs::create_dir_all(&dir).unwrap();
+    for folder in ["steam/bin", "logs", "quiet"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for (file, text) in [("logs/run.log", "1"), ("quiet/keep.txt", "k")] {
+        fs::write(root.join(file), text).unwrap();
+    }
+    // An unpacked folder keeps its archive date, before and after a refill.
+    let long_ago = SystemTime::now() - Duration::from_secs(1_000_000);
+    fs::File::open(root.join("steam/bin"))
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    let config = amalgam_search::config::IndexConfig::from_roots(std::slice::from_ref(&root));
+    let mut saved = index::scan_config(&config, &dir, 1, None, &|| false, &|_| {})
+        .unwrap()
+        .unwrap();
+    saved.saved_at = index::now() + 60;
+    // Refilled with its date set back (stat misses it); a log grown in place;
+    // and a deletion in a folder the kernel did not report.
+    fs::write(root.join("steam/bin/tool"), "t").unwrap();
+    fs::File::open(root.join("steam/bin"))
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    fs::write(root.join("logs/run.log"), "1234567").unwrap();
+    fs::remove_file(root.join("quiet/keep.txt")).unwrap();
+    let folder = |p: &str| root.join(p).into_os_string().into_vec();
+    let mut changed = vec![folder("steam/bin"), folder("logs")];
+    changed.sort();
+    let known = HashMap::from([(root.clone(), index::Known::Folders(changed))]);
+    let by_set = index::quick_scan_with(&config, &dir, &saved, &known, &|| false, &|_| {}, None)
+        .unwrap()
+        .unwrap();
+    let by_stat = index::quick_scan(&config, &dir, &saved, &|| false, &|_| {}, None)
+        .unwrap()
+        .unwrap();
+    let files = |s: &index::Snapshot| -> Vec<(String, u64)> {
+        let t = &s.entries;
+        (0..t.len())
+            .filter(|&i| t.row(i).kind == index::Kind::File)
+            .map(|i| (t.entry(i).display_path(), t.row(i).size))
+            .collect()
+    };
+    let name = |p: &str| root.join(p).display().to_string();
+    assert_eq!(
+        files(&by_set),
+        [
+            (name("logs/run.log"), 7),
+            // Not reported, so kept as saved without a look.
+            (name("quiet/keep.txt"), 1),
+            (name("steam/bin/tool"), 1),
+        ]
+    );
+    // The date check misses the backdated folder (and the in-place edit).
+    assert!(!files(&by_stat).iter().any(|(p, _)| p.ends_with("tool")));
+}
+
+#[test]
+fn ntfs_root_from_records_matches_what_linux_lists() {
+    use amalgam_search::changes::FileRecord;
+    use std::collections::HashMap;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("windows");
+    let dir = temp.path().join("cache");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(root.join("Users/me")).unwrap();
+    fs::write(root.join("Users/me/a.txt"), "a").unwrap();
+    let config = amalgam_search::config::IndexConfig::from_roots(std::slice::from_ref(&root));
+    let saved = index::scan_config(&config, &dir, 1, None, &|| false, &|_| {})
+        .unwrap()
+        .unwrap();
+    let record = |record, parent, dir, name: &str| FileRecord {
+        record,
+        parent,
+        dir,
+        size: 5,
+        modified: 1_700_000_000,
+        created: 1_600_000_000,
+        name: name.into(),
+    };
+    // Root is record 5. `ghost.txt` is in the MFT but not in what Linux
+    // lists; `b.txt` is new and real; `x.tmp` is an excluded type.
+    fs::write(root.join("Users/me/b.txt"), "b").unwrap();
+    let records = vec![
+        record(40, 5, true, "Users"),
+        record(41, 40, true, "me"),
+        record(42, 41, false, "a.txt"),
+        record(43, 41, false, "b.txt"),
+        record(44, 41, false, "ghost.txt"),
+        record(45, 41, false, "x.tmp"),
+    ];
+    let known = HashMap::from([(root.clone(), index::Known::Records(records))]);
+    let built = index::quick_scan_with(&config, &dir, &saved, &known, &|| false, &|_| {}, None)
+        .unwrap()
+        .unwrap();
+    let paths: Vec<String> = built
+        .entries
+        .entries()
+        .iter()
+        .map(|e| e.display_path())
+        .collect();
+    let name = |p: &str| root.join(p).display().to_string();
+    assert_eq!(
+        paths,
+        [
+            root.display().to_string(),
+            name("Users"),
+            name("Users/me"),
+            name("Users/me/a.txt"),
+            name("Users/me/b.txt"),
+        ]
+    );
+    // Sizes and dates come from the records, not from disk.
+    let b = built
+        .entries
+        .entries()
+        .into_iter()
+        .find(|e| e.name() == b"b.txt")
+        .unwrap();
+    assert_eq!((b.size, b.modified), (5, 1_700_000_000));
+}
+
+#[test]
 fn startup_catch_up_reads_only_changed_folders() {
     use std::time::{Duration, SystemTime};
     let temp = tempfile::tempdir().unwrap();
