@@ -674,6 +674,34 @@ fn startup_catch_up_reads_only_changed_folders() {
     assert_eq!(scheduled.fingerprint(), config.fingerprint());
 }
 
+/// Only the settings that decide the entries (or the watched folders) change
+/// the fingerprint; timing settings keep a saved index.
+#[test]
+fn fingerprint_follows_only_the_indexing_settings() {
+    let config = amalgam_search::config::IndexConfig::from_roots(&["/data".into()]);
+    let base = config.fingerprint();
+    let mut timing = config.clone();
+    timing.event_debounce_ms = 900;
+    timing.fallback_rescan_seconds = 60;
+    timing.startup_scan_delay_seconds = 600;
+    timing.unload_after_idle_seconds = 300;
+    timing.roots[0].schedule = amalgam_search::config::Schedule::Interval { seconds: 60 };
+    assert_eq!(timing.fingerprint(), base, "timing settings keep the index");
+    let changes: [fn(&mut amalgam_search::config::IndexConfig); 6] = [
+        |c| c.roots[0].monitor = false,
+        |c| c.roots[0].recursive = false,
+        |c| c.excluded_files.push("*.log".into()),
+        |c| c.excluded_file_types.push("bak".into()),
+        |c| c.exclude_snapshots = false,
+        |c| c.removable_drives = true,
+    ];
+    for change in changes {
+        let mut other = config.clone();
+        change(&mut other);
+        assert_ne!(other.fingerprint(), base, "{other:?}");
+    }
+}
+
 #[test]
 fn duplicates_by_name_size_and_contents() {
     let temp = tempfile::tempdir().unwrap();

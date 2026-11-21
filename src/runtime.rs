@@ -664,6 +664,9 @@ impl Worker {
                     Command::Stop => break 'run,
                     Command::Settings(next) => {
                         let index_changed = next.index != config;
+                        // Timing settings (schedules, delays, idle unload)
+                        // change no entries, so they need no walk.
+                        let rules_changed = next.index.fingerprint() != config.fingerprint();
                         // Added roots, exclusions and exceptions only change
                         // their own paths, which are scanned on their own;
                         // any other change re-walks everything.
@@ -674,7 +677,9 @@ impl Worker {
                             config = self.settings.read().unwrap().index.clone();
                             *event_policy.write().unwrap() = EventPolicy::new(&config)?;
                             reset_deadlines(&config, &mut deadlines);
-                            if only_added && !current.entries.is_empty() {
+                            if !rules_changed {
+                                // The same entries: nothing to read again.
+                            } else if only_added && !current.entries.is_empty() {
                                 changed.extend(added);
                                 dirty = Some(Instant::now() - Duration::from_secs(60));
                             } else {

@@ -271,16 +271,64 @@ pub fn normalize_file_type(input: &str) -> Option<String> {
     .then_some(ext)
 }
 impl IndexConfig {
-    /// A hash of everything that decides which entries are indexed, kept
-    /// with the index: a saved index made with other settings is walked
-    /// again in full at start-up.
+    /// A hash of the settings that decide which entries are indexed (and
+    /// which folders are watched, which needs a walk to set up), kept with
+    /// the index: a saved index made with other settings is walked again in
+    /// full at start-up. Timing settings are left out, so adding or changing
+    /// one keeps the saved index.
     pub fn fingerprint(&self) -> u64 {
-        let mut rules = self.clone();
-        for root in &mut rules.roots {
-            root.schedule = Schedule::Never;
-        }
-        rules.event_debounce_ms = 0;
-        rules.fallback_rescan_seconds = 0;
+        // Every field is named, so a new one does not compile until it is
+        // either hashed below or ignored with `_` (timing only).
+        let Self {
+            roots,
+            excluded_folders,
+            included_folders,
+            exclude_snapshots,
+            excluded_files,
+            included_files,
+            exclude_hidden,
+            exclude_file_types,
+            excluded_file_types,
+            removable_drives,
+            event_debounce_ms: _,
+            fallback_rescan_seconds: _,
+            startup_scan_delay_seconds: _,
+            unload_after_idle_seconds: _,
+        } = self;
+        let roots: Vec<_> = roots
+            .iter()
+            .map(|root| {
+                let RootConfig {
+                    path,
+                    enabled,
+                    recursive,
+                    monitor,
+                    keep_offline,
+                    removable,
+                    list,
+                    schedule: _,
+                } = root;
+                serde_json::json!({
+                    "path": path, "enabled": enabled, "recursive": recursive,
+                    "monitor": monitor, "keep_offline": keep_offline,
+                    "removable": removable, "list": list,
+                })
+            })
+            .collect();
+        // Named keys (kept sorted by serde_json), so the order or Rust names
+        // of the fields do not change the hash.
+        let rules = serde_json::json!({
+            "roots": roots,
+            "excluded_folders": excluded_folders,
+            "included_folders": included_folders,
+            "exclude_snapshots": exclude_snapshots,
+            "excluded_files": excluded_files,
+            "included_files": included_files,
+            "exclude_hidden": exclude_hidden,
+            "exclude_file_types": exclude_file_types,
+            "excluded_file_types": excluded_file_types,
+            "removable_drives": removable_drives,
+        });
         serde_json::to_vec(&rules)
             .unwrap_or_default()
             .iter()
