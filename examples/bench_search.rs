@@ -26,7 +26,7 @@ fn main() {
         ));
     }
     let s = Snapshot {
-        entries: amalgam_search::table::Table::from_entries(entries),
+        entries: amalgam_search::table::Table::from_entries(entries).into(),
         generation: 1,
         ..Default::default()
     };

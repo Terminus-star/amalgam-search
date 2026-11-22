@@ -1502,6 +1502,17 @@ impl Expr {
         matches!(self, Self::Content { .. } | Self::Dupe(_))
     }
     /// The `fuzzy:` terms whose scores rank a result (not those under `!`).
+    /// Whether a term compares entries with each other across the index
+    /// (`dupe:`, `child:`, `empty:`), so it must see one whole table rather
+    /// than the saved table and a delta separately.
+    fn needs_whole_table(&self) -> bool {
+        match self {
+            Self::And(v) | Self::Or(v) => v.iter().any(Self::needs_whole_table),
+            Self::Not(x) => x.needs_whole_table(),
+            Self::Dupe(_) | Self::Child { .. } | Self::Empty => true,
+            _ => false,
+        }
+    }
     fn fuzzy_terms<'a>(&'a self, out: &mut Vec<(&'a Needle, bool)>) {
         match self {
             Self::And(v) | Self::Or(v) => v.iter().for_each(|x| x.fuzzy_terms(out)),
@@ -1604,6 +1615,11 @@ impl Bits {
     fn invert(&mut self) {
         self.words.iter_mut().for_each(|a| *a = !*a);
         self.trim();
+    }
+    /// Clears the rows set in `words` (the same layout: row `i` is bit
+    /// `i % 64` of word `i / 64`), such as a delta's removed rows.
+    fn and_not_words(&mut self, words: &[u64]) {
+        self.words.iter_mut().zip(words).for_each(|(a, b)| *a &= !b);
     }
     fn count(&self) -> usize {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
@@ -2300,26 +2316,185 @@ pub struct SearchResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<Detail>,
 }
+/// Searches the index: the saved table, and the changes since it was saved
+/// when there are any (`Snapshot::delta`). With changes, each part is searched
+/// for the page's worth of results and the two lists are merged in the
+/// requested order, so the saved table is never copied to apply them. The
+/// few operators that compare entries across the index search one merged
+/// table instead (built once per delta).
 pub fn search(
     snapshot: &Snapshot,
     request: &SearchRequest,
     cancellation: Option<(&AtomicU64, u64)>,
 ) -> Result<SearchResponse> {
+    let limit = request.limit.min(10_000);
+    let Some(delta) = snapshot.delta.as_deref().filter(|d| !d.is_empty()) else {
+        return search_one(
+            snapshot,
+            &snapshot.entries,
+            None,
+            request,
+            (limit, false),
+            cancellation,
+        )
+        .map(|(response, _)| response);
+    };
+    let started = std::time::Instant::now();
+    if Query::parse_mode(&request.query, request.mode())?
+        .0
+        .needs_whole_table()
+    {
+        let whole = delta.merged(&snapshot.entries);
+        return search_one(snapshot, whole, None, request, (limit, false), cancellation)
+            .map(|(response, _)| response);
+    }
+    // Each part's best `offset + limit`, then one merge.
+    let want = request.offset.saturating_add(limit);
+    let window = SearchRequest {
+        offset: 0,
+        limit: want,
+        ..request.clone()
+    };
+    let removed = Some(delta.removed_words());
+    let (saved, saved_scores) = search_one(
+        snapshot,
+        &snapshot.entries,
+        removed,
+        &window,
+        (want, true),
+        cancellation,
+    )?;
+    let (added, added_scores) = search_one(
+        snapshot,
+        delta.added(),
+        None,
+        &window,
+        (want, true),
+        cancellation,
+    )?;
+    let total = saved.total + added.total;
+    let with_details = |response: SearchResponse, scores: Vec<i64>| {
+        let details = response
+            .details
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::repeat(None));
+        let scores = scores.into_iter().map(Some).chain(std::iter::repeat(None));
+        response
+            .entries
+            .into_iter()
+            .zip(details)
+            .zip(scores)
+            .map(|((entry, detail), score)| (entry, detail, score.unwrap_or(0)))
+            .collect::<Vec<_>>()
+    };
+    let mut left = with_details(saved, saved_scores).into_iter().peekable();
+    let mut right = with_details(added, added_scores).into_iter().peekable();
+    let order = merge_order(request);
+    let mut page = Vec::with_capacity(limit);
+    let mut skipped = 0;
+    while page.len() < limit {
+        let next = match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) => {
+                if order((&a.0, a.2), (&b.0, b.2)).is_le() {
+                    left.next()
+                } else {
+                    right.next()
+                }
+            }
+            (Some(_), None) => left.next(),
+            (None, Some(_)) => right.next(),
+            (None, None) => None,
+        };
+        let Some(next) = next else { break };
+        if skipped < request.offset {
+            skipped += 1;
+            continue;
+        }
+        page.push(next);
+    }
+    let details = if request.details {
+        page.iter()
+            .filter_map(|(_, detail, _)| detail.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(SearchResponse {
+        entries: page.into_iter().map(|(entry, _, _)| entry).collect(),
+        total,
+        generation: snapshot.generation,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
+        id: request.id,
+        details,
+    })
+}
+
+/// The order `search_one` gives each sort, for merging two of its pages:
+/// the same keys, with path order where it breaks ties by row (rows are in
+/// path order). `score` is the relevance score (other sorts ignore it).
+fn merge_order(
+    request: &SearchRequest,
+) -> impl Fn((&Entry, i64), (&Entry, i64)) -> std::cmp::Ordering + '_ {
+    use crate::table::{name_cmp, path_cmp};
+    move |(a, score_a), (b, score_b)| {
+        let path = || path_cmp(&a.path, &b.path);
+        let order = match request.sort {
+            Sort::Name => name_cmp(a.name(), b.name()).then_with(path),
+            Sort::Path => path(),
+            Sort::Size => a.size.cmp(&b.size).then_with(path),
+            Sort::Modified => a.modified.cmp(&b.modified).then_with(path),
+            Sort::Created => a.created.cmp(&b.created).then_with(path),
+            Sort::Items => a.items.cmp(&b.items).then_with(path),
+            Sort::Type => (a.kind != Kind::Folder)
+                .cmp(&(b.kind != Kind::Folder))
+                .then_with(|| {
+                    let lower = |e: &Entry| extension(e.name()).to_ascii_lowercase();
+                    lower(a).cmp(&lower(b))
+                })
+                .then_with(|| name_cmp(a.name(), b.name()))
+                .then_with(path),
+            Sort::Relevance => score_b
+                .cmp(&score_a)
+                .then_with(|| name_cmp(a.name(), b.name()))
+                .then_with(path),
+        };
+        if request.descending {
+            order.reverse()
+        } else {
+            order
+        }
+    }
+}
+
+/// One table's search: `removed` rows (a delta's) never match. Also returns
+/// the relevance score of each result when ordering by relevance (for
+/// merging pages), else nothing.
+fn search_one(
+    snapshot: &Snapshot,
+    table: &Table,
+    removed: Option<&[u64]>,
+    request: &SearchRequest,
+    (limit, scores): (usize, bool),
+    cancellation: Option<(&AtomicU64, u64)>,
+) -> Result<(SearchResponse, Vec<i64>)> {
     let started = std::time::Instant::now();
     let cancelled = || cancellation.is_some_and(|(a, n)| a.load(Ordering::Relaxed) != n);
     if cancelled() {
         bail!("Query cancelled");
     }
-    let table = &snapshot.entries;
     let mode = request.mode();
     let mut query = Query::parse_mode(&request.query, mode)?;
     query.0.prepare(table);
     query.0.fill_fuzzy(table, &cancelled)?;
-    let limit = request.limit.min(10_000);
-    let bits = match query.0 {
+    let mut bits = match query.0 {
         Expr::All => None,
         _ => Some(query.0.eval(table, &cancelled)?),
     };
+    if let Some(removed) = removed {
+        let bits = bits.get_or_insert_with(|| Bits::ones(table.len()));
+        bits.and_not_words(removed);
+    }
     // Both: the rows the query matches read exactly, ranked above the
     // fuzzy-only ones (one more evaluation, only when the order needs it).
     let exact = if mode == Mode::Both
@@ -2537,14 +2712,69 @@ pub fn search(
     } else {
         Vec::new()
     };
-    Ok(SearchResponse {
-        entries: page.into_iter().map(|i| table.entry(i as usize)).collect(),
-        total,
-        generation: snapshot.generation,
-        elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
-        id: request.id,
-        details,
-    })
+    let scores = if scores && request.sort == Sort::Relevance {
+        relevance(
+            &query,
+            snapshot,
+            table,
+            &page,
+            request.recent,
+            exact.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
+    Ok((
+        SearchResponse {
+            entries: page.into_iter().map(|i| table.entry(i as usize)).collect(),
+            total,
+            generation: snapshot.generation,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
+            id: request.id,
+            details,
+        },
+        scores,
+    ))
+}
+
+/// The relevance score of each row of a page, as `Sort::Relevance` orders
+/// by it (the score in `details`, without its ranges and MIME type).
+fn relevance(
+    query: &Query,
+    snapshot: &Snapshot,
+    table: &Table,
+    page: &[u32],
+    recent: bool,
+    exact: Option<&Bits>,
+) -> Vec<i64> {
+    let mut terms = Vec::new();
+    query.0.fuzzy_terms(&mut terms);
+    let mut matchers: Vec<_> = terms
+        .iter()
+        .map(|&(needle, case)| (fuzzy_matcher(needle, case), case))
+        .collect();
+    let now = match snapshot.scanned_at {
+        0 => crate::index::now() as i64,
+        at => at as i64,
+    };
+    let signals = Signals::new(table, now, recent);
+    page.iter()
+        .map(|&row| {
+            let row = row as usize;
+            let name = table.name(row);
+            let fuzzy: i64 = matchers
+                .iter_mut()
+                .filter_map(|(m, case)| fuzzy_score(m, &fuzzy_text(name, *case)))
+                .map(i64::from)
+                .sum();
+            let first = if exact.is_some_and(|e| e.get(row)) {
+                EXACT_FIRST
+            } else {
+                0
+            };
+            fuzzy + signals.of(table, row) + first
+        })
+        .collect()
 }
 
 /// The score, matched ranges and MIME type of each row of a page; the score
@@ -3338,5 +3568,162 @@ mod empty_index {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod delta_search {
+    use super::*;
+    use crate::delta::Delta;
+    use crate::index::Entry;
+
+    /// A small deterministic random source (no dependency needed).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+    const WORDS: &[&str] = &[
+        "notes",
+        "readme",
+        "main",
+        "lnotes",
+        "data",
+        "x",
+        "Știință",
+        "b-notes",
+    ];
+    const EXTS: &[&str] = &["txt", "md", "rs", "PNG", ""];
+
+    fn file(rng: &mut Lcg, folder: &str) -> Entry {
+        let word = WORDS[rng.next(WORDS.len() as u64) as usize];
+        let ext = EXTS[rng.next(EXTS.len() as u64) as usize];
+        let name = if ext.is_empty() {
+            format!("{word}{}", rng.next(50))
+        } else {
+            format!("{word}{}.{ext}", rng.next(50))
+        };
+        Entry::new(
+            format!("{folder}/{name}").into_bytes(),
+            Kind::File,
+            rng.next(10_000),
+            1_800_000_000 - rng.next(90 * 86_400) as i64,
+        )
+    }
+    /// `count` files at most: a name drawn twice is kept once, as a folder
+    /// can hold it once.
+    fn files_in(rng: &mut Lcg, folder: &str, count: u64) -> Vec<Entry> {
+        let mut files: Vec<Entry> = (0..count).map(|_| file(rng, folder)).collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        files.dedup_by(|a, b| a.path == b.path);
+        files
+    }
+
+    /// Searching the saved table plus a delta gives what searching a table
+    /// rebuilt with the same entries gives: same entries, order, totals and
+    /// details, for every sort, direction, page and kind of query.
+    #[test]
+    fn a_delta_searches_like_a_rebuilt_table() {
+        let mut rng = Lcg(7);
+        let folders = ["/r/a", "/r/a/deep", "/r/b", "/r/c", "/r/d/e"];
+        let mut current: Vec<Entry> = folders
+            .iter()
+            .flat_map(|f| files_in(&mut rng, f, 40))
+            .collect();
+        let base = Table::from_entries(current.clone());
+        let mut delta = Delta::new(base.len());
+        // Rescans: a folder's files (not its subfolders') are replaced.
+        for round in 0..12 {
+            let folder = folders[rng.next(folders.len() as u64) as usize];
+            let count = rng.next(30);
+            let fresh = files_in(&mut rng, folder, count);
+            // A rescan of the folder sees its own files anew and its
+            // subfolders' files as they are now.
+            let inside = |e: &Entry| crate::table::within(&e.path, folder.as_bytes());
+            let direct =
+                |e: &Entry| e.path.rsplitn(2, |b| *b == b'/').nth(1) == Some(folder.as_bytes());
+            let below: Vec<Entry> = current
+                .iter()
+                .filter(|e| inside(e) && !direct(e))
+                .cloned()
+                .collect();
+            current.retain(|e| !inside(e));
+            let mut subtree = fresh;
+            subtree.extend(below);
+            current.extend(subtree.iter().cloned());
+            delta = delta.replace(&base, folder.as_bytes(), &Table::from_entries(subtree));
+            assert_eq!(delta.len(&base), current.len(), "round {round}");
+        }
+        let with_delta = Snapshot {
+            entries: base.into(),
+            scanned_at: 1_800_000_000,
+            delta: Some(std::sync::Arc::new(delta)),
+            ..Default::default()
+        };
+        let rebuilt = Snapshot {
+            entries: Table::from_entries(current).into(),
+            scanned_at: 1_800_000_000,
+            ..Default::default()
+        };
+        let queries = [
+            ("", Mode::Exact),
+            ("notes", Mode::Exact),
+            ("x", Mode::Exact),
+            ("ext:md;txt", Mode::Exact),
+            ("!readme", Mode::Exact),
+            ("path:/r/a/", Mode::Exact),
+            ("<main | data> ext:rs", Mode::Exact),
+            ("ștIINȚĂ", Mode::Exact),
+            ("nts", Mode::Fuzzy),
+            ("lnotes", Mode::Both),
+            ("dupe:", Mode::Exact),
+        ];
+        let sorts = [
+            Sort::Name,
+            Sort::Path,
+            Sort::Size,
+            Sort::Modified,
+            Sort::Type,
+            Sort::Created,
+            Sort::Items,
+            Sort::Relevance,
+        ];
+        let mut checked = 0;
+        for (query, mode) in queries {
+            for sort in sorts {
+                for descending in [false, true] {
+                    for (offset, limit) in [(0, 5), (0, 1000), (7, 9), (60, 25)] {
+                        let request = SearchRequest {
+                            query: query.into(),
+                            sort,
+                            descending,
+                            offset,
+                            limit,
+                            mode,
+                            details: true,
+                            ..Default::default()
+                        };
+                        let a = search(&with_delta, &request, None).unwrap();
+                        let b = search(&rebuilt, &request, None).unwrap();
+                        let what = format!(
+                            "{query:?} {mode:?} {sort:?} desc={descending} {offset}+{limit}"
+                        );
+                        assert_eq!(a.total, b.total, "total: {what}");
+                        let paths = |r: &SearchResponse| -> Vec<String> {
+                            r.entries.iter().map(|e| e.display_path()).collect()
+                        };
+                        assert_eq!(paths(&a), paths(&b), "{what}");
+                        assert_eq!(a.details, b.details, "details: {what}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 11 * 8 * 2 * 4);
     }
 }

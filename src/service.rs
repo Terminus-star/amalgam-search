@@ -145,7 +145,7 @@ pub fn reconcile_watched(
             .filter(|r| r.enabled)
             .map(|r| r.path.0.clone())
             .collect(),
-        entries,
+        entries: entries.into(),
         generation: snapshot.generation + 1,
         scanned_at: index::now(),
         errors,
@@ -153,6 +153,7 @@ pub fn reconcile_watched(
         saved_at: 0,
         config: config.fingerprint(),
         walked: snapshot.walked.clone(),
+        delta: None,
     };
     // A rescan of a whole root (scheduled or asked for) walked it completely.
     next.mark_walked(
@@ -162,6 +163,161 @@ pub fn reconcile_watched(
             .map(|t| t.as_os_str().as_bytes().to_vec()),
     );
     Ok(Some(next))
+}
+
+/// What `reconcile_delta` made of a set of changed paths.
+pub struct DeltaUpdate {
+    /// The same saved table with a new delta.
+    pub snapshot: Snapshot,
+    /// What changed, for the change history.
+    pub changes: Vec<crate::journal::Change>,
+    /// Each folder read again and its rows now, for the delta log.
+    pub replaced: Vec<(Vec<u8>, crate::table::Table)>,
+}
+
+/// Whether `changed` is small enough for `reconcile_delta`: the saved rows
+/// it would read again (counted on the saved table, an upper bound) are at
+/// most `limit`. A larger update (a whole root, a big folder moved) is cheaper
+/// as one copy of the table than as a delta that big.
+pub fn suits_delta(snapshot: &Snapshot, changed: &BTreeSet<PathBuf>, limit: usize) -> bool {
+    let base = &snapshot.entries;
+    let mut rows = 0;
+    for path in changed {
+        let bytes = path.as_os_str().as_bytes();
+        let start = base.lower_bound(bytes);
+        rows += base.subtree_end(start, bytes) - start;
+        if rows > limit {
+            return false;
+        }
+    }
+    true
+}
+
+/// `reconcile_watched` without copying the table: each changed folder is
+/// read again on its own and goes into the snapshot's delta, so a change to
+/// one file costs that folder's listing, not a copy of every row.
+pub fn reconcile_delta(
+    snapshot: &Snapshot,
+    changed: &BTreeSet<PathBuf>,
+    config: &IndexConfig,
+    dir: &Path,
+    cancel: &dyn Fn() -> bool,
+    progress: &dyn Fn(usize),
+    watch: index::WatchHook,
+) -> Result<Option<DeltaUpdate>> {
+    // As in `reconcile_watched`: changed paths inside enabled roots, in
+    // component order, without those inside another one.
+    let roots = config.paths();
+    let mut targets: Vec<PathBuf> = changed
+        .iter()
+        .filter(|path| !index::excluded(path, dir) && roots.iter().any(|r| path.starts_with(r)))
+        .cloned()
+        .collect();
+    targets.sort_by(|a, b| path_cmp(a.as_os_str().as_bytes(), b.as_os_str().as_bytes()));
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(targets.len());
+    for target in targets {
+        if kept.last().is_none_or(|last| !target.starts_with(last)) {
+            kept.push(target);
+        }
+    }
+    let base = &snapshot.entries;
+    let empty = crate::delta::Delta::new(base.len());
+    let mut delta: Option<crate::delta::Delta> = None;
+    let mut errors = snapshot.errors.clone();
+    let mut error_count = snapshot.error_count;
+    let mut visited = 0;
+    // Every rescanned folder's rows before and after, compared in one go so
+    // a move between two of them is recorded as a move. The folders are in
+    // path order and none is inside another, so appending keeps both sorted.
+    let mut all_before = Builder::default();
+    let mut all_after = Builder::default();
+    let mut replaced = Vec::with_capacity(kept.len());
+    for target in &kept {
+        if cancel() {
+            return Ok(None);
+        }
+        // The folder's rows now, saved table and delta together: what the
+        // scan keeps where it cannot read (an unplugged drive, an unchanged
+        // file list), and what the change history compares with.
+        let bytes = target.as_os_str().as_bytes();
+        let current = delta
+            .as_ref()
+            .or(snapshot.delta.as_deref())
+            .unwrap_or(&empty);
+        let before = current.subtree(base, bytes);
+        let mut builder = Builder::default();
+        match fs::symlink_metadata(target) {
+            Ok(_) => {
+                let mut log = index::ScanLog {
+                    errors: &mut errors,
+                    count: &mut error_count,
+                    visited: &mut visited,
+                };
+                let targets = [target.clone()];
+                if !index::scan_into(
+                    config,
+                    dir,
+                    Some(&targets),
+                    Some(&before),
+                    &mut builder,
+                    &mut log,
+                    cancel,
+                    progress,
+                    watch,
+                )? {
+                    return Ok(None);
+                }
+            }
+            // Gone: its rows are replaced by none.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => index::record_error(
+                &mut errors,
+                &mut error_count,
+                format!("{}: {e}", target.display()),
+            ),
+        }
+        let fresh = builder.finish();
+        all_before.copy_range(&before, 0, before.len());
+        all_after.copy_range(&fresh, 0, fresh.len());
+        delta = Some(current.replace(base, bytes, &fresh));
+        replaced.push((bytes.to_vec(), fresh));
+    }
+    let mut next = Snapshot {
+        roots: config
+            .roots
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.path.0.clone())
+            .collect(),
+        entries: snapshot.entries.clone(),
+        generation: snapshot.generation + 1,
+        scanned_at: index::now(),
+        errors,
+        error_count,
+        // Still the time the saved table was saved: the delta is on top of it.
+        saved_at: snapshot.saved_at,
+        config: config.fingerprint(),
+        walked: snapshot.walked.clone(),
+        delta: delta
+            .map(std::sync::Arc::new)
+            .or_else(|| snapshot.delta.clone()),
+    };
+    next.mark_walked(
+        kept.iter()
+            .filter(|t| roots.contains(t))
+            .map(|t| t.as_os_str().as_bytes().to_vec()),
+    );
+    let changes = crate::journal::diff(
+        &all_before.finish(),
+        &all_after.finish(),
+        None,
+        index::now() as i64,
+    );
+    Ok(Some(DeltaUpdate {
+        snapshot: next,
+        changes,
+        replaced,
+    }))
 }
 
 #[derive(Serialize, Deserialize)]

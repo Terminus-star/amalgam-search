@@ -5,6 +5,7 @@ pub mod changes;
 pub mod changes_ui;
 pub mod client;
 pub mod config;
+pub mod delta;
 #[cfg(feature = "gui")]
 pub mod desktop;
 pub mod efu;

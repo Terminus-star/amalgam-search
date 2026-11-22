@@ -41,7 +41,7 @@ fn wait(runtime: &Runtime, f: impl Fn(&index::Snapshot, &service::Status) -> boo
     }
 }
 fn has(s: &index::Snapshot, name: &[u8]) -> bool {
-    s.entries.iter().any(|e| e.name() == name)
+    s.compacted().entries.iter().any(|e| e.name() == name)
 }
 
 #[test]
@@ -274,6 +274,7 @@ fn offline_roots_keep_their_entries_and_added_roots_scan_alone() {
             .read()
             .unwrap()
             .snapshot
+            .compacted()
             .entries
             .entries()
             .iter()
@@ -399,7 +400,8 @@ fn live_changes_are_recorded_in_the_history() {
     wait(&runtime, |s, _| has(s, b"final.txt"));
     fs::write(root.join("final.txt"), b"longer now").unwrap();
     wait(&runtime, |s, _| {
-        s.entries
+        s.compacted()
+            .entries
             .iter()
             .any(|e| e.name() == b"final.txt" && e.size == 10)
     });

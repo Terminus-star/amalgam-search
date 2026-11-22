@@ -153,7 +153,7 @@ fn scan_links_names_exclusions_and_persistence() {
 #[test]
 fn deterministic_pagination_and_cancellation() {
     let s = index::Snapshot {
-        entries: amalgam_search::table::Table::from_entries(vec![e("c"), e("a"), e("b")]),
+        entries: amalgam_search::table::Table::from_entries(vec![e("c"), e("a"), e("b")]).into(),
         generation: 4,
         ..Default::default()
     };
@@ -189,7 +189,8 @@ fn everything_style_functions_and_folding() {
             entry("/home/Poze/École.jpg", f, 90_000, none),
             entry("/home/Poze/report-final.txt", f, 10, none),
             entry("/home/report.txt", f, 1, none),
-        ]),
+        ])
+        .into(),
         ..Default::default()
     };
     let names = |query: &str, sort: Sort, descending: bool| -> Vec<String> {
@@ -321,7 +322,8 @@ fn type_sort_and_type_filters() {
             entry("/d/photos/x.JPG", index::Kind::File),
             entry("/d/.hidden", index::Kind::File),
             entry("/d/notes.md", index::Kind::File),
-        ]),
+        ])
+        .into(),
         ..Default::default()
     };
     let names = |query: &str, sort, descending| -> Vec<String> {
@@ -370,6 +372,100 @@ fn subtree_reconciliation_matches_fresh_walk() {
     let fresh = index::scan(&roots, &cache, 2);
     assert_eq!(new.entries.entries(), fresh.entries.entries());
 }
+/// Updates into a delta, over several rounds, give the same index as a
+/// fresh walk; so does loading it back (saved index plus `delta.log`), and
+/// saving merges the delta in and removes the log.
+#[test]
+fn delta_updates_match_a_fresh_walk_and_survive_a_reload() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("files");
+    fs::create_dir_all(root.join("a/deep")).unwrap();
+    fs::create_dir_all(root.join("b")).unwrap();
+    fs::write(root.join("a/one.txt"), b"1").unwrap();
+    fs::write(root.join("a/deep/two.txt"), b"22").unwrap();
+    fs::write(root.join("b/three.txt"), b"333").unwrap();
+    let cache = store::prepare(&t.path().join("cache")).unwrap();
+    let config = amalgam_search::config::IndexConfig::from_roots(std::slice::from_ref(&root));
+    let saved = index::scan(std::slice::from_ref(&root), &cache, 1);
+    let saved_at = store::save(&cache, &saved).unwrap();
+    let mut current = store::load(&cache).unwrap();
+    assert_eq!(current.saved_at, saved_at);
+    let rounds: [(&dyn Fn(), Vec<PathBuf>); 4] = [
+        // A file added and one changed in place.
+        (
+            &|| {
+                fs::write(root.join("a/new.md"), b"new").unwrap();
+                fs::write(root.join("b/three.txt"), b"three!").unwrap();
+            },
+            vec![root.join("a/new.md"), root.join("b/three.txt")],
+        ),
+        // A folder moved: both sides change.
+        (
+            &|| fs::rename(root.join("a/deep"), root.join("b/deep")).unwrap(),
+            vec![root.join("a/deep"), root.join("b/deep")],
+        ),
+        // The same folder again (its rows are already in the delta).
+        (
+            &|| fs::write(root.join("b/deep/four.txt"), b"4").unwrap(),
+            vec![root.join("b/deep")],
+        ),
+        // A folder removed, as a whole folder rescan.
+        (
+            &|| fs::remove_dir_all(root.join("a")).unwrap(),
+            vec![root.join("a")],
+        ),
+    ];
+    for (round, (change, paths)) in rounds.iter().enumerate() {
+        change();
+        let changed: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+        let update = service::reconcile_delta(
+            &current,
+            &changed,
+            &config,
+            &cache,
+            &|| false,
+            &|_| {},
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!update.changes.is_empty(), "round {round}: history");
+        store::delta_log::append(
+            &cache,
+            update.snapshot.saved_at,
+            update.snapshot.entries.len(),
+            update.snapshot.generation,
+            &update.replaced,
+        )
+        .unwrap();
+        // The saved table is shared, not copied.
+        assert!(std::sync::Arc::ptr_eq(
+            &current.entries,
+            &update.snapshot.entries
+        ));
+        current = update.snapshot;
+        let fresh = index::scan(std::slice::from_ref(&root), &cache, 2);
+        let want = fresh.entries.entries();
+        assert_eq!(current.compacted().entries.entries(), want, "round {round}");
+        let reloaded = store::load(&cache).unwrap();
+        assert!(reloaded.delta.is_some(), "round {round}: log read");
+        // The generation comes back with it, so it never goes backwards.
+        assert_eq!(reloaded.generation, current.generation, "round {round}");
+        assert_eq!(
+            reloaded.compacted().entries.entries(),
+            want,
+            "round {round}: reload"
+        );
+        assert_eq!(reloaded.len(), want.len());
+    }
+    // Saving merges the delta and drops the log.
+    store::save(&cache, &current).unwrap();
+    assert!(!cache.join("delta.log").exists());
+    let reloaded = store::load(&cache).unwrap();
+    assert!(reloaded.delta.is_none());
+    let fresh = index::scan(std::slice::from_ref(&root), &cache, 3);
+    assert_eq!(reloaded.entries.entries(), fresh.entries.entries());
+}
 fn wait_for(rt: &service::Runtime, predicate: impl Fn(&index::Snapshot) -> bool) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
@@ -395,19 +491,41 @@ fn live_create_move_delete_and_restart() {
         .unwrap();
     wait_for(&rt, |s| s.generation > 0);
     fs::write(root.join("first.rs"), b"one").unwrap();
-    wait_for(&rt, |s| s.entries.iter().any(|e| e.name() == b"first.rs"));
+    wait_for(&rt, |s| {
+        s.compacted()
+            .entries
+            .iter()
+            .any(|e| e.name() == b"first.rs")
+    });
     fs::rename(root.join("first.rs"), root.join("second.rs")).unwrap();
     wait_for(&rt, |s| {
-        s.entries.iter().any(|e| e.name() == b"second.rs")
-            && !s.entries.iter().any(|e| e.name() == b"first.rs")
+        s.compacted()
+            .entries
+            .iter()
+            .any(|e| e.name() == b"second.rs")
+            && !s
+                .compacted()
+                .entries
+                .iter()
+                .any(|e| e.name() == b"first.rs")
     });
     let outside = t.path().join("incoming");
     fs::create_dir_all(outside.join("sub")).unwrap();
     fs::write(outside.join("sub/deep.txt"), b"data").unwrap();
     fs::rename(outside, root.join("incoming")).unwrap();
-    wait_for(&rt, |s| s.entries.iter().any(|e| e.name() == b"deep.txt"));
+    wait_for(&rt, |s| {
+        s.compacted()
+            .entries
+            .iter()
+            .any(|e| e.name() == b"deep.txt")
+    });
     fs::remove_dir_all(root.join("incoming")).unwrap();
-    wait_for(&rt, |s| !s.entries.iter().any(|e| e.name() == b"deep.txt"));
+    wait_for(&rt, |s| {
+        !s.compacted()
+            .entries
+            .iter()
+            .any(|e| e.name() == b"deep.txt")
+    });
     let prior_generation = rt.state.read().unwrap().snapshot.generation;
     rt.rescan();
     wait_for(&rt, |s| s.generation > prior_generation);
@@ -416,8 +534,15 @@ fn live_create_move_delete_and_restart() {
     fs::write(root.join("offline.txt"), b"offline change").unwrap();
     let rt = service::Runtime::start(vec![root], cache, Duration::from_secs(60)).unwrap();
     wait_for(&rt, |s| {
-        s.entries.iter().any(|e| e.name() == b"offline.txt")
-            && !s.entries.iter().any(|e| e.name() == b"second.rs")
+        s.compacted()
+            .entries
+            .iter()
+            .any(|e| e.name() == b"offline.txt")
+            && !s
+                .compacted()
+                .entries
+                .iter()
+                .any(|e| e.name() == b"second.rs")
     });
 }
 #[test]
@@ -429,7 +554,9 @@ fn damaged_cache_preserved_and_rebuilt() {
     let cache = store::prepare(&t.path().join("cache")).unwrap();
     fs::write(cache.join("index.bin"), b"this is not an index").unwrap();
     let rt = service::Runtime::start(vec![root], cache.clone(), Duration::from_secs(60)).unwrap();
-    wait_for(&rt, |s| s.entries.iter().any(|e| e.name() == b"ok.txt"));
+    wait_for(&rt, |s| {
+        s.compacted().entries.iter().any(|e| e.name() == b"ok.txt")
+    });
     drop(rt);
     assert_eq!(store::load(&cache).unwrap().entries.len(), 2);
     assert!(fs::read_dir(&cache).unwrap().any(|e| {
@@ -452,9 +579,58 @@ fn root_updates_are_persisted() {
         service::Runtime::start(vec![a.clone()], cache.clone(), Duration::from_secs(60)).unwrap();
     wait_for(&rt, |s| s.generation > 0);
     rt.set_roots(vec![a, b]);
-    wait_for(&rt, |s| s.entries.iter().any(|e| e.name() == b"added.txt"));
+    wait_for(&rt, |s| {
+        s.compacted()
+            .entries
+            .iter()
+            .any(|e| e.name() == b"added.txt")
+    });
     drop(rt);
     assert_eq!(store::load(&cache).unwrap().roots.len(), 2);
+}
+#[test]
+fn index_unloads_when_idle_and_reloads_for_a_search() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    let cache = temp.path().join("cache");
+    let rt = service::Runtime::start(vec![root.clone()], cache, Duration::from_secs(60)).unwrap();
+    wait_for(&rt, |s| {
+        s.compacted().entries.iter().any(|e| e.name() == b"a.txt")
+    });
+    // A change after the save: kept in the delta and its log, not saved.
+    fs::write(root.join("b.txt"), "b").unwrap();
+    wait_for(&rt, |s| {
+        s.delta.is_some() && s.compacted().entries.iter().any(|e| e.name() == b"b.txt")
+    });
+    let generation = rt.state.read().unwrap().snapshot.generation;
+    // A timing setting: applied without walking again.
+    let mut settings = rt.handle.settings();
+    settings.index.unload_after_idle_seconds = 1;
+    rt.handle.apply_settings(settings).unwrap();
+    let start = Instant::now();
+    while !rt.state.read().unwrap().unloaded {
+        assert!(start.elapsed() < Duration::from_secs(10), "never unloaded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(rt.state.read().unwrap().snapshot.entries.is_empty());
+    let back = rt.handle.snapshot().unwrap();
+    assert!(
+        back.compacted()
+            .entries
+            .iter()
+            .any(|e| e.name() == b"a.txt")
+    );
+    // Loaded back with the logged change, at the same generation.
+    assert!(
+        back.compacted()
+            .entries
+            .iter()
+            .any(|e| e.name() == b"b.txt")
+    );
+    assert_eq!(back.generation, generation);
+    assert!(!rt.state.read().unwrap().unloaded);
 }
 #[test]
 fn relative_root_and_pseudo_filesystems() {

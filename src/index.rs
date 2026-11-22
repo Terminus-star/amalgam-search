@@ -136,8 +136,10 @@ fn kind_of(m: &fs::Metadata) -> Kind {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub roots: Vec<Vec<u8>>,
+    /// The saved table, shared: an update with a delta keeps the same one
+    /// (and its caches) instead of copying it.
     #[serde(skip)]
-    pub entries: Table,
+    pub entries: std::sync::Arc<Table>,
     pub generation: u64,
     pub scanned_at: u64,
     pub errors: Vec<String>,
@@ -152,13 +154,41 @@ pub struct Snapshot {
     /// that were missed while Amalgam Search was not running.
     #[serde(default)]
     pub walked: Vec<(Vec<u8>, u64)>,
+    /// Changes since `entries` was saved, kept beside it rather than copied
+    /// into it (see `delta`). None: `entries` is current.
+    #[serde(skip)]
+    pub delta: Option<std::sync::Arc<crate::delta::Delta>>,
 }
 impl Snapshot {
+    /// How many entries the index has, with its delta applied.
+    pub fn len(&self) -> usize {
+        match &self.delta {
+            Some(delta) => delta.len(&self.entries),
+            None => self.entries.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// This snapshot with its delta merged into one table (built on the
+    /// heap; for saving, and for scans that need the whole table). Without
+    /// a delta, the same table, shared.
+    pub fn compacted(&self) -> Self {
+        let entries = match self.delta.as_deref().filter(|d| !d.is_empty()) {
+            Some(delta) => std::sync::Arc::new(delta.merge(&self.entries)),
+            None => self.entries.clone(),
+        };
+        Self {
+            entries,
+            delta: None,
+            ..self.header()
+        }
+    }
     /// The same metadata with no entries, for persistence headers.
     pub fn header(&self) -> Self {
         Self {
             roots: self.roots.clone(),
-            entries: Table::default(),
+            entries: Table::default().into(),
             generation: self.generation,
             scanned_at: self.scanned_at,
             errors: self.errors.clone(),
@@ -166,6 +196,7 @@ impl Snapshot {
             saved_at: self.saved_at,
             config: self.config,
             walked: self.walked.clone(),
+            delta: None,
         }
     }
     /// When `root` was last walked completely (0: never).
@@ -332,7 +363,7 @@ pub fn scan_config_watched(
         .collect();
     let mut snapshot = Snapshot {
         roots: roots.clone(),
-        entries: builder.finish(),
+        entries: builder.finish().into(),
         generation,
         scanned_at: now(),
         errors,
@@ -746,7 +777,7 @@ pub fn quick_scan_with(
             .filter(|r| r.enabled)
             .map(|r| r.path.0.clone())
             .collect(),
-        entries,
+        entries: entries.into(),
         generation: previous.generation + 1,
         scanned_at: now(),
         errors,
@@ -754,6 +785,8 @@ pub fn quick_scan_with(
         saved_at: 0,
         config: config.fingerprint(),
         walked: previous.walked.clone(),
+        // A complete table: whatever delta the previous one had is in it.
+        delta: None,
     }))
 }
 

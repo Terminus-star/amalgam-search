@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod delta_log;
 mod legacy;
 mod map;
 mod sections;
@@ -298,7 +299,16 @@ impl Counts {
 /// so a crash leaves either the previous index or the new one, never a mix.
 /// The mapped cache (`map`) follows; it is only a cache, so failing to write
 /// it does not fail the save.
-pub fn save(dir: &Path, snapshot: &Snapshot) -> Result<()> {
+/// Returns the time saved, the new index's `saved_at`.
+pub fn save(dir: &Path, snapshot: &Snapshot) -> Result<u64> {
+    // Pending changes go into the saved table; the log of them goes after.
+    let compacted;
+    let snapshot = if snapshot.delta.as_deref().is_some_and(|d| !d.is_empty()) {
+        compacted = snapshot.compacted();
+        &compacted
+    } else {
+        snapshot
+    };
     let target = dir.join(INDEX);
     let temp = dir.join(format!("{INDEX}.tmp-{}", std::process::id()));
     let saved_at = crate::index::now();
@@ -367,7 +377,9 @@ pub fn save(dir: &Path, snapshot: &Snapshot) -> Result<()> {
     match result {
         Ok(stamp) => {
             let _ = map::write(dir, &snapshot.entries.sections(), &stamp);
-            Ok(())
+            // The new index includes every logged change.
+            delta_log::remove(dir);
+            Ok(saved_at)
         }
         Err(e) => {
             let _ = fs::remove_file(&temp);
@@ -406,9 +418,11 @@ pub fn load_with(dir: &Path, use_map: bool) -> Result<Snapshot> {
     if &magic != MAGIC {
         bail!("Unknown index format; it will be rebuilt");
     }
-    let snapshot = load_current(dir, file, size, use_map)?;
-    {
-        // The change log (`delta.log`) is read here once it exists.
+    let mut snapshot = load_current(dir, file, size, use_map)?;
+    // The changes since this index was saved (`delta.log`), on top of it.
+    if let Some((delta, generation)) = delta_log::read(dir, &snapshot.entries, snapshot.saved_at) {
+        snapshot.delta = Some(std::sync::Arc::new(delta));
+        snapshot.generation = generation;
     }
     Ok(snapshot)
 }
@@ -586,7 +600,7 @@ mod tests {
         let none = crate::table::NO_DATE;
         Snapshot {
             roots: vec![b"/d".to_vec(), b"/home/user/docs".to_vec()],
-            entries: Table::from_entries(vec![
+            entries: std::sync::Arc::new(Table::from_entries(vec![
                 entry("/d", Kind::Folder, 0, 5, none),
                 entry("/d/a.txt", Kind::File, 10, 1_700_000_000, 1_600_000_000),
                 entry("/d/sub", Kind::Folder, 0, 5, none),
@@ -605,7 +619,7 @@ mod tests {
                 entry("/home/user/docs", Kind::Folder, 0, 9, none),
                 entry("/home/user/docs/Readme", Kind::File, 100, 9, none),
                 entry("/home/user/docs/readme.md", Kind::File, 100, 9, none),
-            ]),
+            ])),
             generation,
             scanned_at: 11,
             error_count: 2,

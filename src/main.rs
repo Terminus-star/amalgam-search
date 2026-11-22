@@ -335,7 +335,7 @@ fn run() -> Result<()> {
                 let s = store::load(&dir)?;
                 println!(
                     "{} entries · generation {} · scanned {} · {} traversal errors",
-                    s.entries.len(),
+                    s.len(),
                     s.generation,
                     s.scanned_at,
                     s.error_count

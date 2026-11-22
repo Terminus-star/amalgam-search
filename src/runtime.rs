@@ -352,6 +352,89 @@ impl EventPolicy {
                 })
     }
 }
+/// The index just saved, mapped from `index.map` instead of the copy a scan
+/// or update built on the heap. The same entries, but as page cache: the
+/// kernel can drop those pages when memory is short and read them back on
+/// the next search, while heap has to stay (or go to swap). None, keeping
+/// the heap copy, unless the files on disk are exactly the ones just saved.
+/// Per-table caches (folded names, ranking signals) start again lazily.
+fn mapped(dir: &Path, saved: &Snapshot) -> Option<Snapshot> {
+    let mapped = store::load(dir).ok()?;
+    (mapped.entries.is_mapped()
+        && mapped.generation == saved.generation
+        && mapped.len() == saved.len())
+    .then_some(mapped)
+}
+/// Saves `snapshot` with its delta merged in, and returns what to keep: the
+/// mapped table when it maps, else the merged heap table, with the saved
+/// time either way, so the next delta log is written for this index.
+fn save_compacted(dir: &Path, snapshot: &Snapshot) -> Result<Snapshot> {
+    let mut next = snapshot.compacted();
+    next.saved_at = store::save(dir, &next)?;
+    Ok(mapped(dir, &next).unwrap_or(next))
+}
+/// Whether the delta is due to be merged into a new saved index: large
+/// enough that searching two tables costs more than it saves, or an hour old.
+/// The log counts too: a busy folder read again and again keeps the delta
+/// small but adds its listing to the log each time.
+fn compaction_due(dir: &Path, snapshot: &Snapshot, since: Option<Instant>) -> bool {
+    let Some(delta) = snapshot.delta.as_deref() else {
+        return false;
+    };
+    let rows = delta.removed_count() + delta.added().len();
+    rows >= COMPACT_ROWS.max(snapshot.entries.len() / 50)
+        || since.is_some_and(|t| t.elapsed() >= COMPACT_AFTER)
+        || store::delta_log::size(dir) >= COMPACT_LOG_BYTES
+        // A `dupe:`, `child:` or `empty:` search built a merged copy.
+        || delta.has_merged()
+}
+/// When a delta loaded from the log began: the time its index was saved, so
+/// a daemon that starts and stops (`--exit-when-idle`) still compacts hourly.
+fn delta_began(snapshot: &Snapshot) -> Option<Instant> {
+    snapshot.delta.as_ref()?;
+    let age = Duration::from_secs(index::now().saturating_sub(snapshot.saved_at));
+    Some(Instant::now().checked_sub(age).unwrap_or_else(Instant::now))
+}
+/// Writes a delta update to the log, or marks the index unsaved when it
+/// cannot be logged: the saved index is not the one the delta is on (never
+/// saved, or merged in memory, which already marked it unsaved), or the
+/// header changed (roots, settings, walked roots), which the log does not
+/// hold. While unsaved, nothing more is logged; the save covers it all.
+fn log_update(
+    dir: &Path,
+    previous: &Snapshot,
+    update: &crate::service::DeltaUpdate,
+    unsaved: &mut Option<Instant>,
+    marks: &mut Marks,
+) {
+    let next = &update.snapshot;
+    let header_same = next.roots == previous.roots
+        && next.config == previous.config
+        && next.walked == previous.walked;
+    if unsaved.is_some() || next.saved_at == 0 || !header_same {
+        unsaved.get_or_insert_with(Instant::now);
+        return;
+    }
+    let logged = store::delta_log::append(
+        dir,
+        next.saved_at,
+        next.entries.len(),
+        next.generation,
+        &update.replaced,
+    );
+    match logged {
+        // Index plus log is the saved state now, so the kernel marks hold
+        // for this generation (as after a save).
+        Ok(()) if marks.index_generation == previous.generation => {
+            marks.index_generation = next.generation;
+            save_marks(dir, marks);
+        }
+        Ok(()) => {}
+        Err(_) => {
+            unsaved.get_or_insert_with(Instant::now);
+        }
+    }
+}
 /// glibc keeps freed heap memory for reuse; after replacing a large index
 /// (and, from the socket server, after a burst of searches), return it to
 /// the system so idle memory reflects what is actually in use.
@@ -529,6 +612,13 @@ fn catch_up_missed_rescans(
 /// them again through their folders' changed times (and files changed in
 /// place at the next full walk), so they are delayed, never lost.
 const SAVE_DELAY: Duration = Duration::from_secs(300);
+/// A delta this old is merged into a new saved index (`compaction_due`).
+const COMPACT_AFTER: Duration = Duration::from_secs(3600);
+/// A delta with this many rows (removed plus added), or 2% of the index if
+/// more, is merged sooner.
+const COMPACT_ROWS: usize = 50_000;
+/// A delta log this large is merged sooner.
+const COMPACT_LOG_BYTES: u64 = 32 << 20;
 struct Worker {
     dir: PathBuf,
     state: Shared,
@@ -562,7 +652,7 @@ impl Worker {
         if index::root_paths(&current.roots) == config.paths() {
             let mut s = state.write().unwrap();
             s.snapshot = current.clone();
-            s.status.entries = current.entries.len();
+            s.status.entries = current.len();
             s.status.generation = current.generation;
         }
         // Searches waiting for the saved index may go ahead (with an empty
@@ -619,6 +709,9 @@ impl Worker {
         // Changes since the last save. Full scans save at once; smaller
         // updates are batched (like Everything) and saved on exit.
         let mut unsaved: Option<Instant> = None;
+        // When the current delta began (the first update since the last
+        // save); it is merged into a new saved index by `compaction_due`.
+        let mut delta_since: Option<Instant> = delta_began(&current);
         // Cost of the last incremental update. During bursts of changes the
         // next update waits ten times as long, keeping background CPU low.
         let mut update_cost = Duration::ZERO;
@@ -821,6 +914,19 @@ impl Worker {
                 // missed next time. A root the helper cannot answer for is
                 // checked by date, as before.
                 kernel_notes.clear();
+                // A whole walk or check reads the whole table: pending
+                // changes are merged into it first.
+                // So does an update too large for a delta, which copies the
+                // table. The merged table is not what is on disk, so it is
+                // saved the old way and nothing is logged against it.
+                let small = !full
+                    && !quick
+                    && crate::service::suits_delta(&current, &changed, COMPACT_ROWS);
+                if !small && current.delta.as_deref().is_some_and(|d| !d.is_empty()) {
+                    current = Arc::new(current.compacted());
+                    unsaved.get_or_insert_with(Instant::now);
+                }
+                let mut logged_changes = None;
                 let known = if full || quick {
                     kernel_changes(
                         Path::new(crate::changes::SOCKET),
@@ -850,10 +956,25 @@ impl Worker {
                     index::quick_scan_with(
                         &config, dir, &current, &known, &cancel, &progress, hook,
                     )?
+                } else if small {
+                    // Only the changed folders are read again, into the delta;
+                    // the delta log keeps them across a restart.
+                    crate::service::reconcile_delta(
+                        &current, &changed, &config, dir, &cancel, &progress, hook,
+                    )?
+                    .map(|update| {
+                        log_update(dir, &current, &update, &mut unsaved, &mut marks);
+                        delta_since.get_or_insert_with(Instant::now);
+                        logged_changes = Some(update.changes);
+                        update.snapshot
+                    })
                 } else {
                     crate::service::reconcile_watched(
                         &current, &changed, &config, dir, &cancel, &progress, hook,
                     )?
+                    .inspect(|_| {
+                        unsaved.get_or_insert_with(Instant::now);
+                    })
                 };
                 if let Some(watcher) = &watcher {
                     if (full || quick) && next.is_some() {
@@ -870,21 +991,24 @@ impl Worker {
                 if !full {
                     update_cost = update_started.elapsed().min(Duration::from_secs(3));
                 }
-                if let Some(next) = next {
+                if let Some(mut next) = next {
                     // What changed on disk goes to the history; an update
                     // caused by other settings (roots, exclusions) does not.
                     if next.config == current.config
                         && next.roots == current.roots
                         && !current.entries.is_empty()
                     {
-                        let targets: Option<Vec<PathBuf>> =
-                            (!full && !quick).then(|| changed.iter().cloned().collect());
-                        let changes = crate::journal::diff(
-                            &current.entries,
-                            &next.entries,
-                            targets.as_deref(),
-                            index::now() as i64,
-                        );
+                        // A delta update found its changes as it went.
+                        let changes = logged_changes.take().unwrap_or_else(|| {
+                            let targets: Option<Vec<PathBuf>> =
+                                (!full && !quick).then(|| changed.iter().cloned().collect());
+                            crate::journal::diff(
+                                &current.entries,
+                                &next.entries,
+                                targets.as_deref(),
+                                index::now() as i64,
+                            )
+                        });
                         if let Err(e) = journal.append(&changes) {
                             state.write().unwrap().status.message =
                                 format!("Cannot record changes: {e}");
@@ -894,24 +1018,31 @@ impl Worker {
                         {
                             let mut s = state.write().unwrap();
                             s.status.phase = "saving".into();
-                            s.status.visited = next.entries.len();
+                            s.status.visited = next.len();
                             s.status.message = "Saving index…".into();
                         }
                         signals.notify(state);
                         let result = store::save(dir, &next);
-                        unsaved = if result.is_ok() {
+                        unsaved = if let Ok(saved_at) = result {
                             marks = Marks {
                                 index_generation: next.generation,
                                 ..std::mem::take(&mut fresh_marks)
                             };
                             save_marks(dir, &marks);
+                            // The saved time, for the delta log, even if
+                            // the table stays on the heap.
+                            next.saved_at = saved_at;
+                            if let Some(mapped) = mapped(dir, &next) {
+                                next = mapped;
+                            }
+                            delta_since = None;
                             None
                         } else {
                             Some(Instant::now())
                         };
-                        result
+                        result.map(|_| ())
                     } else {
-                        unsaved.get_or_insert_with(Instant::now);
+                        // A delta update: logged (or marked unsaved) above.
                         Ok(())
                     };
                     current = Arc::new(next);
@@ -920,7 +1051,7 @@ impl Worker {
                     s.unloaded = false;
                     s.status.scanning = false;
                     s.status.phase = "idle".into();
-                    s.status.entries = current.entries.len();
+                    s.status.entries = current.len();
                     s.status.generation = current.generation;
                     s.status.last_scan = current.scanned_at;
                     s.status.errors = current.errors.clone();
@@ -958,13 +1089,22 @@ impl Worker {
                     continue;
                 }
             }
-            if unsaved.is_some_and(|since| since.elapsed() >= SAVE_DELAY) {
-                match store::save(dir, &current) {
-                    Ok(()) => {
+            // Unsaved changes are saved after a while; logged ones (the
+            // delta) when the delta is large or an hour old.
+            if unsaved.is_some_and(|since| since.elapsed() >= SAVE_DELAY)
+                || (!unloaded && compaction_due(dir, &current, delta_since))
+            {
+                match save_compacted(dir, &current) {
+                    Ok(saved) => {
                         unsaved = None;
+                        delta_since = None;
                         // Later than the marks, so they still hold for it.
-                        marks.index_generation = current.generation;
+                        marks.index_generation = saved.generation;
                         save_marks(dir, &marks);
+                        current = Arc::new(saved);
+                        state.write().unwrap().snapshot = current.clone();
+                        // The heap copy goes once searches using it end.
+                        release_memory();
                     }
                     Err(e) => {
                         unsaved = Some(Instant::now());
@@ -984,6 +1124,9 @@ impl Worker {
                 .min(Duration::from_secs(86400));
             if let Some(since) = unsaved {
                 scheduled = scheduled.min(SAVE_DELAY.saturating_sub(since.elapsed()));
+            }
+            if let Some(since) = delta_since.filter(|_| !unloaded) {
+                scheduled = scheduled.min(COMPACT_AFTER.saturating_sub(since.elapsed()));
             }
             // Idle with nothing pending: free the index; the next search or
             // change loads it back from disk (about 0.2 s).
@@ -1028,10 +1171,29 @@ impl Worker {
         }
         // Changes that arrived just before quitting are applied first, so
         // the saved index does not miss them.
-        if !changed.is_empty()
+        // They go into the delta log like any update, so quitting does not
+        // rewrite the whole index; only changes not in the log are saved.
+        // A large burst, or an index that is being saved anyway, takes the
+        // old way: one merged copy, saved below.
+        let small =
+            unsaved.is_none() && crate::service::suits_delta(&current, &changed, COMPACT_ROWS);
+        if !changed.is_empty() && changed.len() <= 1000 && small {
+            if let Ok(Some(update)) = crate::service::reconcile_delta(
+                &current,
+                &changed,
+                &config,
+                dir,
+                &|| false,
+                &|_| {},
+                None,
+            ) {
+                log_update(dir, &current, &update, &mut unsaved, &mut marks);
+                current = Arc::new(update.snapshot);
+            }
+        } else if !changed.is_empty()
             && changed.len() <= 1000
             && let Ok(Some(next)) = crate::service::reconcile_watched(
-                &current,
+                &current.compacted(),
                 &changed,
                 &config,
                 dir,
