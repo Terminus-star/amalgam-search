@@ -140,6 +140,17 @@ const NO_MATCH: i32 = 1;
 const FAILED: u8 = 2;
 
 fn main() -> std::process::ExitCode {
+    // glibc gives each new thread its own malloc pool ("arena", up to 8 per
+    // core) and keeps memory freed there for that pool. The daemon's many
+    // short-lived search and scan threads left ~100 MB freed but kept this
+    // way (measured: 101 MB idle after start-up with the default, 4 MB with
+    // two). Two pools shared by every thread reuse it instead. Set before
+    // any thread starts.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only sets an allocator option; no thread exists yet.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
