@@ -284,3 +284,108 @@ fn a_client_takes_over_when_its_daemon_goes_away() {
     drop(session);
     assert!(!store::socket_path(&cache, "search.sock").exists());
 }
+
+/// `search_apps` over the socket: the daemon reads the app list on the first
+/// request (from the XDG folders of its environment, here a temporary one),
+/// answers with the launcher's fields, follows a new app, and reports the
+/// list in `status.apps`.
+#[test]
+fn the_daemon_answers_search_apps() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, cache) = indexed();
+    let home = t.path().join("home");
+    let apps = home.join("data/applications");
+    fs::create_dir_all(&apps).unwrap();
+    fs::create_dir_all(home.join("config/menus")).unwrap();
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("kate"), "").unwrap();
+    fs::set_permissions(bin.join("kate"), fs::Permissions::from_mode(0o755)).unwrap();
+    let entry = |name: &str, extra: &str| {
+        format!("[Desktop Entry]\nType=Application\nName={name}\nExec=kate %U\nIcon=kate\n{extra}")
+    };
+    fs::write(
+        apps.join("org.kde.kate.desktop"),
+        entry("Kate", "GenericName=Text Editor\nActions=new;\n[Desktop Action new]\nName=New Session\nExec=kate -n\n"),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_ams"))
+        .arg("--data-dir")
+        .arg(&cache)
+        .arg("daemon")
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_DATA_DIRS", home.join("none"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CURRENT_DESKTOP", "KDE")
+        .env("PATH", &bin)
+        .env("LANG", "C")
+        .env_remove("LANGUAGE")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child);
+    let socket = store::socket_path(&cache, "search.sock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        assert!(Instant::now() < deadline, "daemon socket never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = service::request(&cache, &Request::Status).unwrap().status;
+    assert_eq!(status.apps.phase, "off", "not read until asked");
+    let ask = |json: serde_json::Value| {
+        let request: amalgam_search::apps::search::AppsRequest =
+            serde_json::from_value(json).unwrap();
+        let response = service::request(&cache, &Request::SearchApps(request)).unwrap();
+        assert!(response.error.is_none(), "{:?}", response.error);
+        (response.apps.unwrap(), response.status)
+    };
+    let (reply, status) = ask(
+        serde_json::json!({"query": "edit", "details": true, "id": 4, "session": "launcher-apps"}),
+    );
+    assert_eq!(reply.id, Some(4));
+    assert_eq!(reply.total, 1);
+    let kate = &reply.items[0];
+    assert_eq!(
+        (kate.id.as_str(), kate.name.as_str(), kate.icon.as_str()),
+        ("org.kde.kate.desktop", "Kate", "kate")
+    );
+    assert_eq!(kate.exec, "kate %U");
+    assert_eq!(kate.actions[0].exec, "kate -n");
+    assert_eq!(kate.detail.as_ref().unwrap().field, "generic_name");
+    assert_eq!(
+        (
+            status.apps.phase.as_str(),
+            status.apps.count,
+            status.apps.watching
+        ),
+        ("ready", 1, true)
+    );
+    // A new app appears without a restart.
+    fs::write(apps.join("org.kde.lokalize.desktop"), entry("Lokalize", "")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (reply, _) = ask(serde_json::json!({"query": "", "sort": "name"}));
+        if reply.total == 2 {
+            let names: Vec<&str> = reply.items.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(names, ["Kate", "Lokalize"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the new app never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // File search still answers alongside.
+    let files = service::request(
+        &cache,
+        &Request::Search(
+            serde_json::from_value(serde_json::json!({
+                "query": "ext:pdf", "sort": "Name", "descending": false, "limit": 5, "offset": 0
+            }))
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(files.search.unwrap().total, 1);
+}

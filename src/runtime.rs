@@ -40,6 +40,10 @@ pub struct Status {
     #[serde(default)]
     pub offline: Vec<String>,
     pub message: String,
+    /// The application list for `search_apps` (filled in by the socket
+    /// server, which owns it).
+    #[serde(default)]
+    pub apps: crate::apps::live::AppsStatus,
 }
 pub struct State {
     pub snapshot: Arc<Snapshot>,

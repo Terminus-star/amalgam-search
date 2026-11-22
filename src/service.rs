@@ -324,19 +324,32 @@ pub fn reconcile_delta(
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
     Search(SearchRequest),
+    /// Application search for the launcher (docs/socket-protocol.md).
+    SearchApps(crate::apps::search::AppsRequest),
     Status,
     Rescan,
-    RescanRoot { path: crate::config::RawPath },
-    Pause { paused: bool },
+    RescanRoot {
+        path: crate::config::RawPath,
+    },
+    Pause {
+        paused: bool,
+    },
     Settings,
-    SetSettings { settings: Box<Settings> },
-    Watch { after: u64 },
+    SetSettings {
+        settings: Box<Settings>,
+    },
+    Watch {
+        after: u64,
+    },
     Shutdown,
     Pulse,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Response {
     pub search: Option<SearchResponse>,
+    /// The reply to `search_apps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<crate::apps::search::AppsResponse>,
     pub status: Status,
     pub error: Option<String>,
     #[serde(default)]
@@ -374,7 +387,12 @@ impl Sessions {
         (counter, number)
     }
 }
-fn handle_client(mut stream: UnixStream, handle: &Handle, sessions: &Sessions) {
+fn handle_client(
+    mut stream: UnixStream,
+    handle: &Handle,
+    sessions: &Sessions,
+    apps: &crate::apps::live::AppIndex,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
@@ -386,6 +404,7 @@ fn handle_client(mut stream: UnixStream, handle: &Handle, sessions: &Sessions) {
         return;
     }
     let mut search = None;
+    let mut apps_reply = None;
     let mut settings = None;
     let mut run = || -> Result<()> {
         if line.len() > 4 * 1024 * 1024 {
@@ -397,6 +416,14 @@ fn handle_client(mut stream: UnixStream, handle: &Handle, sessions: &Sessions) {
                 let ticket = r.session.as_deref().map(|name| sessions.ticket(name));
                 let cancel = ticket.as_ref().map(|(counter, n)| (counter.as_ref(), *n));
                 search = Some(query::search(&snapshot, &r, cancel)?);
+            }
+            Request::SearchApps(r) => {
+                // Read (and watched) on the first request, which waits.
+                let list = apps.apps()?;
+                let usage = apps.usage(r.activity.as_deref());
+                let ticket = r.session.as_deref().map(|name| sessions.ticket(name));
+                let cancel = ticket.as_ref().map(|(counter, n)| (counter.as_ref(), *n));
+                apps_reply = Some(crate::apps::search::search(&list, &usage, &r, cancel)?);
             }
             Request::Status => {}
             Request::Rescan => handle.rescan(None)?,
@@ -415,9 +442,12 @@ fn handle_client(mut stream: UnixStream, handle: &Handle, sessions: &Sessions) {
         Ok(())
     };
     let error = run().err().map(|e| e.to_string());
+    let mut status = handle.status();
+    status.apps = apps.status();
     let response = Response {
         search,
-        status: handle.status(),
+        apps: apps_reply,
+        status,
         error,
         settings,
     };
@@ -541,18 +571,24 @@ impl Server {
             let (tx, rx) = mpsc::sync_channel::<UnixStream>(16);
             let rx = Arc::new(Mutex::new(rx));
             let sessions = Arc::new(Sessions::default());
+            // The launcher's app list: nothing is read until it is asked
+            // for; dropped (and its watcher stopped) with the workers.
+            let apps = Arc::new(crate::apps::live::AppIndex::new(
+                crate::apps::desktop::Env::current(),
+            ));
             let mut workers = Vec::new();
             for _ in 0..4 {
                 let rx = rx.clone();
                 let handle = server_handle.clone();
                 let sessions = sessions.clone();
+                let apps = apps.clone();
                 let used = used.clone();
                 workers.push(thread::spawn(move || {
                     loop {
                         let stream = rx.lock().unwrap().recv();
                         match stream {
                             Ok(stream) => {
-                                handle_client(stream, &handle, &sessions);
+                                handle_client(stream, &handle, &sessions, &apps);
                                 used.touch();
                                 used.busy.fetch_sub(1, Ordering::Relaxed);
                                 used.ended.notify_all();

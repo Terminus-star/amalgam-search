@@ -1,5 +1,6 @@
 #[cfg(feature = "gui")]
 pub mod actions;
+pub mod apps;
 pub mod changes;
 #[cfg(feature = "gui")]
 pub mod changes_ui;
