@@ -673,6 +673,69 @@ pub enum Known {
     Records(Vec<crate::changes::FileRecord>),
 }
 
+/// A full rescan of the NTFS root `root` from its master file table (the
+/// root helper's `records`, as the start-up check uses), instead of walking
+/// its folders. Walking stats every file, and the kernel then caches an
+/// inode and per-file data for each (~2.7M files: about 5 GB of slab);
+/// reading the table caches nothing. The rows outside `root` are kept as
+/// they are. `previous` must have no delta (`Snapshot::compacted`). None
+/// when cancelled.
+pub fn rescan_root_from_records(
+    config: &crate::config::IndexConfig,
+    data_dir: &Path,
+    previous: &Snapshot,
+    root: &Path,
+    records: &[crate::changes::FileRecord],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<Snapshot>> {
+    let rules = crate::config::PatternRules::new(config)?;
+    let table = &previous.entries;
+    let bytes = root.as_os_str().as_bytes();
+    let start = table.lower_bound(bytes);
+    let end = table.subtree_end(start, bytes);
+    let mut builder = Builder::with_capacity(table.len());
+    builder.copy_range(table, 0, start);
+    let mut errors = previous.errors.clone();
+    let mut error_count = previous.error_count;
+    let mut visited = 0;
+    let mut log = ScanLog {
+        errors: &mut errors,
+        count: &mut error_count,
+        visited: &mut visited,
+    };
+    if !from_records(
+        data_dir,
+        &rules,
+        root,
+        records,
+        table,
+        &mut builder,
+        &mut log,
+        cancel,
+    )? {
+        return Ok(None);
+    }
+    let tail = builder.len();
+    builder.copy_range(table, end, table.len());
+    let entries = builder.finish();
+    entries.splice_name_order(table, &[(0, start, 0), (end, table.len(), tail)]);
+    let mut next = Snapshot {
+        roots: previous.roots.clone(),
+        entries: entries.into(),
+        generation: previous.generation + 1,
+        scanned_at: now(),
+        errors,
+        error_count,
+        saved_at: 0,
+        config: config.fingerprint(),
+        walked: previous.walked.clone(),
+        delta: None,
+    };
+    // Every name on the volume was read: as complete as a walk.
+    next.mark_walked([bytes.to_vec()]);
+    Ok(Some(next))
+}
+
 /// [`quick_scan`], taking the roots in `known` from what the kernel reported.
 pub fn quick_scan_with(
     config: &crate::config::IndexConfig,

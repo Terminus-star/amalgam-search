@@ -1006,3 +1006,94 @@ fn file_lists_are_indexed_under_a_folder() {
     .unwrap();
     assert_eq!(found.total, 1);
 }
+
+/// A whole-root rescan from NTFS file-table records (what the root helper
+/// sends) gives the same index as walking the folders, keeps the other
+/// root's rows, and counts as a full walk of that root.
+#[test]
+fn a_root_rescanned_from_records_matches_a_walk() {
+    use amalgam_search::changes::FileRecord;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let drive = t.path().join("drive");
+    for dir in [
+        home.join("docs"),
+        drive.join("Users/me"),
+        drive.join("Games"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(home.join("docs/a.txt"), b"a").unwrap();
+    fs::write(drive.join("Users/me/old.doc"), b"old").unwrap();
+    fs::write(drive.join("Games/save.dat"), b"1234").unwrap();
+    let cache = store::prepare(&t.path().join("cache")).unwrap();
+    let roots = vec![home.clone(), drive.clone()];
+    let config = amalgam_search::config::IndexConfig::from_roots(&roots);
+    let saved = index::scan(&roots, &cache, 1);
+    // Changes on the drive: a file added, one removed, one rewritten.
+    fs::write(drive.join("Users/me/new.pdf"), b"pdf!").unwrap();
+    fs::remove_file(drive.join("Users/me/old.doc")).unwrap();
+    fs::write(drive.join("Games/save.dat"), b"123456789").unwrap();
+    // The drive's records as the helper sends them: each folder before what
+    // it holds, in path order; the volume's root is record 5.
+    fn records(dir: &std::path::Path, parent: u64, next: &mut u64, out: &mut Vec<FileRecord>) {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        for name in names {
+            let path = dir.join(&name);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            *next += 1;
+            let record = *next;
+            out.push(FileRecord {
+                record,
+                parent,
+                dir: meta.is_dir(),
+                size: meta.len(),
+                modified: meta.mtime(),
+                created: meta
+                    .created()
+                    .ok()
+                    .and_then(|c| c.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(i64::MIN, |d| d.as_secs() as i64),
+                name: name.as_bytes().to_vec(),
+            });
+            if meta.is_dir() {
+                records(&path, record, next, out);
+            }
+        }
+    }
+    let mut from_drive = Vec::new();
+    records(&drive, 5, &mut 100, &mut from_drive);
+    let rescanned =
+        index::rescan_root_from_records(&config, &cache, &saved, &drive, &from_drive, &|| false)
+            .unwrap()
+            .unwrap();
+    let walked = index::scan(&roots, &cache, 2);
+    let paths = |s: &index::Snapshot| -> Vec<(String, u64, i64)> {
+        s.entries
+            .entries()
+            .iter()
+            .map(|e| (e.path_buf().display().to_string(), e.size, e.modified))
+            .collect()
+    };
+    assert_eq!(
+        paths(&rescanned),
+        paths(&walked),
+        "the same index as walking"
+    );
+    assert!(
+        paths(&rescanned)
+            .iter()
+            .any(|p| p.0.ends_with("docs/a.txt")),
+        "the other root is kept"
+    );
+    assert_eq!(rescanned.generation, saved.generation + 1);
+    assert!(
+        rescanned.walked_at(drive.as_os_str().as_bytes()) > 0,
+        "counts as a full walk"
+    );
+}

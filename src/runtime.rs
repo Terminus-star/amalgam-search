@@ -973,9 +973,29 @@ impl Worker {
                         update.snapshot
                     })
                 } else {
-                    crate::service::reconcile_watched(
-                        &current, &changed, &config, dir, &cancel, &progress, hook,
-                    )?
+                    // A whole NTFS root (its scheduled rescan) is read from the
+                    // volume's file table by the root helper rather than walked:
+                    // walking makes the kernel cache every file (~5 GB of slab
+                    // for this drive). The other changes, and a root the helper
+                    // cannot answer for, are read as before.
+                    let rescanned = rescan_ntfs_roots(
+                        &config,
+                        dir,
+                        &current,
+                        &changed,
+                        &cancel,
+                        &mut kernel_notes,
+                    )?;
+                    match rescanned {
+                        NtfsRescan::Cancelled => None,
+                        NtfsRescan::Done { snapshot, rest } if rest.is_empty() => Some(snapshot),
+                        NtfsRescan::Done { snapshot, rest } => crate::service::reconcile_watched(
+                            &snapshot, &rest, &config, dir, &cancel, &progress, hook,
+                        )?,
+                        NtfsRescan::None => crate::service::reconcile_watched(
+                            &current, &changed, &config, dir, &cancel, &progress, hook,
+                        )?,
+                    }
                     .inspect(|_| {
                         unsaved.get_or_insert_with(Instant::now);
                     })
@@ -1394,6 +1414,80 @@ fn kernel_changes(
         }
     }
     known
+}
+
+/// What `rescan_ntfs_roots` did.
+enum NtfsRescan {
+    /// No changed path was a whole NTFS root the helper answered for.
+    None,
+    /// The answered roots, rescanned; `rest` is what is left to read.
+    Done {
+        snapshot: Snapshot,
+        rest: BTreeSet<PathBuf>,
+    },
+    Cancelled,
+}
+
+/// The whole NTFS roots among `changed` (a root's scheduled rescan),
+/// rescanned from the root helper's reading of their master file table
+/// (`index::rescan_root_from_records`), so no folder is walked. A root the
+/// helper cannot answer for stays in `rest` (walked as before), with why in
+/// `notes`. `current` must have no delta.
+fn rescan_ntfs_roots(
+    config: &IndexConfig,
+    dir: &Path,
+    current: &Snapshot,
+    changed: &BTreeSet<PathBuf>,
+    cancel: &dyn Fn() -> bool,
+    notes: &mut Vec<String>,
+) -> Result<NtfsRescan> {
+    use crate::changes::{Answer, Request};
+    let socket = Path::new(crate::changes::SOCKET);
+    if !socket.exists() {
+        return Ok(NtfsRescan::None);
+    }
+    let mut snapshot: Option<Snapshot> = None;
+    let mut rest = changed.clone();
+    for root in config
+        .roots
+        .iter()
+        .filter(|r| r.enabled && r.recursive && r.list.is_none())
+    {
+        let path = root.path.path();
+        if !changed.contains(&path) || filesystem_type(&path) != Some(NTFS_MAGIC) {
+            continue;
+        }
+        let request = Request::Ntfs {
+            mount: path.clone(),
+        };
+        let records = match crate::changes::ask_until(socket, &request, cancel) {
+            // A volume always has files; none means the read went wrong.
+            Ok(Answer::Records(records)) if !records.is_empty() => records,
+            Ok(_) => {
+                notes.push(format!(
+                    "{}: the helper read no files from the volume",
+                    path.display()
+                ));
+                continue;
+            }
+            Err(e) => {
+                notes.push(format!("{}: {e:#}", path.display()));
+                continue;
+            }
+        };
+        let from = snapshot.as_ref().unwrap_or(current);
+        match index::rescan_root_from_records(config, dir, from, &path, &records, cancel)? {
+            Some(next) => {
+                snapshot = Some(next);
+                rest.remove(&path);
+            }
+            None => return Ok(NtfsRescan::Cancelled),
+        }
+    }
+    Ok(match snapshot {
+        Some(snapshot) => NtfsRescan::Done { snapshot, rest },
+        None => NtfsRescan::None,
+    })
 }
 
 #[cfg(test)]
