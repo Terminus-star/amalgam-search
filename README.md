@@ -17,21 +17,23 @@ Version 0.9.0. What works today:
 - **Everything-style syntax.** Space (AND), `|` (OR), `!` (NOT), `< >` grouping,
   wildcards, `ext:`, `size:`, `dm:` / `dc:`, `path:`, `parent:`, `child:`, `dupe:`,
   `empty:`, `regex:`, `content:` and type filters such as `pic:` and `doc:`.
+- **Exact, fuzzy or both.** Plain words match Everything-style, fuzzily (their letters
+  in order, `fuzzy:`), or both with exact matches first; a switch beside the search box.
+- **Relevance and "Recent first".** Best matches first, favouring shallow paths over
+  cache and build folders; optionally also files changed or opened recently (opened:
+  from the desktop's recent files and KDE's activity database).
+- **Parallel search** on all cores, with stale searches cancelled as you type.
 - **GTK window.** Sortable columns, highlighting, preview and thumbnails, bookmarks and
   history, file actions with Undo, a global shortcut and a tray icon.
+- **Terminal UI.** `ams`: type to search, Enter opens, the same modes and "Recent
+  first" as the window.
 - **Command line.** `ams search`, `index`, `daemon`, `status`, `changes` and more, with
   JSON, NUL-separated and Everything file list (`.efu`) output.
-- **Desktop integration.** KRunner and GNOME search providers, and "Search Here" in the
-  folder menus of Dolphin, Nemo, Nautilus, Caja and Thunar.
+- **Desktop integration.** KRunner and GNOME search providers, "Search Here" in the
+  folder menus of Dolphin, Nemo, Nautilus, Caja and Thunar, and a Yazi plugin.
 
-Planned, not built yet:
-
-- **Fuzzy search** in the engine, opt-in next to exact search, on file names first, with
-  ranking by name match, folder depth, noise folders and recency.
-- **Parallel search** that scales with the machine's threads, with cancellation of stale
-  searches.
-- **A terminal UI** with the same search and actions as the window, sharing one app
-  core with it.
+Planned, not built yet: the terminal UI's file actions (rename, delete, Undo) and
+preview, which the window has.
 
 The design work behind these is in [docs/](docs/): the comparison of existing search
 tools, the coding standards and the fuzzy-search prototype's measurements.
@@ -82,6 +84,8 @@ autostart and the background service. There are no published releases yet.
 ```bash
 ams search 'ext:pdf invoice'           # from the saved index
 ams search 'dm:thisweek pic:' --live   # from the running window or daemon
+ams search lnotes --mode both          # exact matches first, then fuzzy ones
+ams                                    # search in the terminal (the window: ams gui)
 ams show --in ~/Projects               # open the window scoped to a folder
 ams changes --since 7d                 # what changed in the indexed folders
 ```

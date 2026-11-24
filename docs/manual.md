@@ -5,7 +5,8 @@ read. It runs with the permissions of your account and never needs root.
 
 ## Getting started
 
-Launch **Amalgam Search** from the application menu or run `ams gui`. Add folders
+Launch **Amalgam Search** from the application menu, or run `ams gui`, for the window;
+run `ams` in a terminal for the terminal interface. Add folders
 with **File → Add Folder…** or **Tools → Options → Folders**. Indexing runs in the
 background and the status bar shows progress, the number of indexed entries and any
 folders that could not be read. Type in the search box: results follow every keystroke.
@@ -113,6 +114,34 @@ while no window is open; the window attaches to it automatically.
 
 ## Search
 
+### Exact, fuzzy or both
+
+The switch beside the search box (in the terminal UI, Ctrl+F) sets how plain words
+match:
+
+- **Exact**, as in Everything: the name contains the word (`notes` finds
+  `my-notes.md`).
+- **Fuzzy**: the name contains the word's letters in order (`lnotes` finds
+  `learning-notes.md`), best match first. Words under 2 letters match nothing.
+- **Both**: either. Every exact match comes first, then the fuzzy ones; a one-letter
+  word still finds exact matches.
+
+Quoted text, wildcards and filters (`ext:`, `path:`, `ww:`, `size:` ...) mean the same in
+every mode, and `fuzzy:word` is fuzzy in any mode. A negated word stays exact too:
+`!draft` leaves out names containing "draft", not every name with those letters in order
+(write `!fuzzy:draft` for that).
+
+**Recent first** (in the terminal UI, Ctrl+R) ranks files you changed or opened in the
+last 30 days higher. "Opened" comes from the desktop: the recent-files list that GTK and
+KDE applications write, and KDE's activity database (Dolphin, the launcher). File access
+times are not used: most systems mount with `noatime`, so they never change.
+
+Fuzzy, Both and Recent first order results by relevance; clicking a column header
+still sorts by that column. Both choices are saved and shared by the window and the
+terminal UI.
+
+### Syntax
+
 | Example | Meaning |
 |---|---|
 | `invoice` | Name contains "invoice" (case-insensitive) |
@@ -123,7 +152,7 @@ while no window is open; the window attaches to it automatically.
 | `"hello world"` | Keep spaces and operators literally |
 | `*.pdf`, `a?c` | Wildcards on the whole name |
 | `ext:rs;toml` | Extension alternatives |
-| `audio:` `zip:` `doc:` `pic:` `video:` | Common file types (the lists behind the type filter) |
+| `audio:` `zip:` `doc:` `pic:` `video:` | Common file types (the lists behind the type filter). `video:` leaves out `.ts`, which is TypeScript far more often than a video stream; use `ext:ts` for either |
 | `file:` / `folder:` | Entry kind |
 | `path:/Projects` | Match the full path; a `/` in a term does the same |
 | `case:README` | Case-sensitive |
@@ -208,7 +237,12 @@ Cancel discards them.
   **Search Here with Amalgam Search** can be added to (or removed from) the folder menu of
   each installed file manager, for your account only: GNOME Files (Nautilus), Nemo,
   Caja, Thunar and Dolphin. Thunar keeps your other custom actions. Thunar and Dolphin
-  may need a restart to show it. (Not available in the snap package.)
+  may need a restart to show it. (Not available in the snap package.) The entry runs
+  Amalgam Search by its full path unless it is in `/usr/bin` or `/usr/local/bin`, because
+  a file manager started by the desktop does not have your shell's `PATH` (a copy in
+  `~/.local/bin`, say, would not be found by name). Dolphin's entry shows the icon of
+  Amalgam Search's application entry (the one you chose in the menu editor, if any), as
+  it was when you added the entry; add it again to pick up a new icon.
 
 Removing or excluding a folder never deletes files; it only removes them from the index.
 `/proc`, `/sys`, `/dev`, `/run` and Amalgam Search's own data folder are always skipped.
@@ -222,9 +256,32 @@ when it is closed. The daily safety rescan catches anything a watch could miss, 
 changes on network mounts or folders beyond the system's watch limit
 (`fs.inotify.max_user_watches`). Watch problems are shown in the status bar.
 
+When a folder could not be watched for a reason that can hide changes (the watch limit,
+or no watcher at all), a check runs every `fallback_rescan_seconds` (30 minutes): the
+same quick check as after a restart, which reads again only the folders whose date (or
+the kernel's change record) differs. A folder without read permission is listed in the
+status bar but does not start these checks, because a scan cannot read it either. The
+check leaves the watches as they are. A full "Reconciling folders…" pass runs only when
+the kernel dropped events (queue overflow), on a rescan you ask for, or after settings
+change.
+
+A link to a folder is indexed as the link and never entered, whether found by a full walk
+or an update of one changed path (only a configured root may itself be a link). Wine
+prefixes contain such links (`dosdevices/z:` points at `/`).
+
 Adding a folder, an exclusion or an always-indexed folder updates just those paths; the
 rest of the index is kept as it is. Pausing indexing keeps searches working against the
 current index; resuming catches up.
+
+Changes do not rewrite the saved index. Each update reads again only the changed folders,
+keeps their rows beside the saved index, and appends them to `delta.log` in the data
+folder, so they survive a restart or a crash and `ams search` sees them without the
+daemon. Searches read the saved index and these changes together. The changes are merged
+into a new saved index once they reach 50,000 rows (or 2% of the index), when the log
+reaches 32 MiB, an hour after the last save, or after a `dupe:`, `child:` or `empty:`
+search. Quitting does not merge them. A large update (a whole indexed folder read again, or
+a big folder moved) instead updates one full copy of the index, saved within five minutes.
+Until a merge, a folder's size and item count leave out the pending changes inside it.
 
 At start-up, Amalgam Search loads the saved index (searches work at once) and then checks
 every indexed folder against it, reading again only the folders whose modification time
@@ -257,6 +314,14 @@ Folder** is offered too. Turn it off in GNOME Settings → Search, or in KDE's S
 Settings → Search → KRunner. The snap package and the portable archive do not install
 it (see [install.md](install.md)).
 
+A running Amalgam Search can also search your **applications** for a launcher: the
+`search_apps` command in [socket-protocol.md](socket-protocol.md), written for
+normandy-launcher. It finds the apps your Plasma menu shows, including what you hid with
+the menu editor, with their names in your language. It ranks them as that launcher does,
+sorted by match, name, most used or newest. The app list is read only when a launcher
+first asks. After that, only the application folders and the menu editor's file are
+watched for changes.
+
 ## File lists
 
 Amalgam Search reads and writes Everything file lists (`.efu`): CSV files with a full path,
@@ -283,6 +348,9 @@ ams search 'ext:pdf !draft'
 ams search 'size:>10mb' --sort size --descending
 ams daemon --root /path/to/files
 ams search invoice --live
+ams search lnotes --mode fuzzy
+ams                                  # the terminal interface (also ams tui)
+ams gui                              # the window
 ams status --live
 ams pause | resume | rescan
 ams show | toggle | quit
@@ -294,9 +362,40 @@ ams paths
 
 `quit` closes the window and the indexer it owns; an independently started daemon keeps
 running (`stop` stops it). `--data-dir /path` keeps a separate index and settings.
-Search supports `--sort name|path|size|modified|type|created|items`, `--descending`,
-`--offset`, `--limit`, `--json`, `--null` and `--efu`; NUL-delimited output is safe for any
-file name. `ams changes` prints the Recent Changes history (`--since 30m`, `12h`,
+
+`ams daemon` runs in the foreground (it never forks). SIGTERM, SIGINT and SIGHUP stop it
+cleanly, as `ams stop` does: pending updates are saved and the socket is removed.
+`--exit-when-idle SECONDS` makes it stop by itself once nothing has asked it anything for
+that long (a connected window keeps it running), for a program that starts it on demand.
+A window or terminal interface attached to a daemon that goes away takes over: it starts
+its own index and socket, and other clients attach to it in turn.
+Search supports `--sort name|path|size|modified|type|created|items|relevance`,
+`--descending`, `--offset`, `--limit`, `--json`, `--null` and `--efu`; NUL-delimited output
+is safe for any file name. `--mode exact|fuzzy|both` sets how plain words match (`--fuzzy`
+is short for `--mode fuzzy`); fuzzy and both default to `--sort relevance`, and
+`--no-recent` leaves recent changes and opens out of that order.
+
+`ams` (or `ams tui`) searches in the terminal, from the running window or daemon if
+there is one; the window is `ams gui`, which the application launcher runs.
+Its screen follows television and lazygit: a search box, the results beside a preview of
+the selected entry (its details, then the start of a text file or a folder's entries;
+under 100 columns the preview goes below, on short terminals it is left out), and a line
+of key hints. The focused panel has a green border; the modes are tabs in the results'
+title.
+
+Typing always goes to the search. Up/Down (or Ctrl+K/Ctrl+J) and Page Up/Down move;
+Enter opens the file with its default application and Ctrl+D its folder; Ctrl+Y copies
+the path; Ctrl+F switches Exact, Fuzzy and Both; Ctrl+R toggles Recent first; Ctrl+U
+clears the search and Ctrl+W deletes a word; Esc or Ctrl+C quits. Tab moves to the
+preview, where j/k, Page Up/Down and g/G scroll, and Tab or Esc return; any other letter
+goes back to typing. F1, or `?` while the search is empty or in the preview, lists every
+key.
+
+The keys leave alone what zellij takes in its normal mode (Ctrl+G, H, O, B, S, T, P, N,
+Q and the Alt keys), so the terminal UI works inside zellij unchanged. If your terminal
+keeps F1 for its own help, use `?`.
+
+`ams changes` prints the Recent Changes history (`--since 30m`, `12h`,
 `7d` or `2w`; `--json`). `ams paths` prints where the index, settings and sockets
 are.
 
