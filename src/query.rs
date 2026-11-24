@@ -2190,10 +2190,13 @@ pub const TYPE_FILTERS: &[(&str, &str, &str)] = &[
         "pic:",
         "arw;avif;bmp;cr2;cr3;dng;gif;heic;heif;ico;jfif;jpe;jpeg;jpg;jxl;nef;orf;png;psd;raf;raw;rw2;svg;tga;tif;tiff;webp;xcf",
     ),
+    // No `ts`: MPEG transport streams have it, but on a computer used for
+    // programming it is TypeScript (25,783 of one index's 27,597 matches).
+    // `ext:ts` still finds either.
     (
         "Video",
         "video:",
-        "3g2;3gp;asf;avi;flv;m2ts;m4v;mkv;mov;mp4;mpeg;mpg;mts;mxf;ogm;ogv;rm;rmvb;ts;vob;webm;wmv",
+        "3g2;3gp;asf;avi;flv;m2ts;m4v;mkv;mov;mp4;mpeg;mpg;mts;mxf;ogm;ogv;rm;rmvb;vob;webm;wmv",
     ),
 ];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]

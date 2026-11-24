@@ -387,6 +387,17 @@ impl Drop for App {
         }
     }
 }
+/// Cancels a timer that may already be gone. GLib destroys a one-shot timer
+/// as soon as it has fired, but the id kept for it is only forgotten when the
+/// message the timer sent is handled; a cancel in between would hit a source
+/// that no longer exists, and `SourceId::remove` panics for that. Inside a GTK
+/// signal handler such a panic cannot unwind and aborts the program (the crash
+/// of 2026-11-24 14:20, in `schedule_preview`).
+fn cancel_timer(id: glib::SourceId) {
+    if let Some(source) = glib::MainContext::default().find_source_by_id(&id) {
+        source.destroy();
+    }
+}
 fn with_app(weak: &AppWeak, f: impl FnOnce(&mut App)) {
     if let Some(app) = weak.upgrade()
         && let Ok(mut app) = app.try_borrow_mut()
@@ -2239,7 +2250,7 @@ impl App {
     /// Loads the preview shortly after the selection settles.
     fn schedule_preview(&mut self) {
         if let Some(timer) = self.preview_timer.take() {
-            timer.remove();
+            cancel_timer(timer);
         }
         if !self.memory.preview {
             return;
@@ -2646,7 +2657,7 @@ impl App {
     /// Saves the window state one second after the last change.
     fn remember(&mut self) {
         if let Some(timer) = self.memory_timer.take() {
-            timer.remove();
+            cancel_timer(timer);
         }
         let messages = self.messages.clone();
         self.memory_timer = Some(glib::timeout_add_local_once(
@@ -2658,7 +2669,7 @@ impl App {
     }
     fn save_memory(&mut self) {
         if let Some(timer) = self.memory_timer.take() {
-            timer.remove();
+            cancel_timer(timer);
         }
         self.memory.columns = self.tree.columns().iter().map(|c| c.width()).collect();
         self.memory.sort = Some(self.sort);
@@ -3992,5 +4003,40 @@ mod tests {
         // valid one after it still applies.
         assert_eq!(highlight_markup("Știință", &[(0, 2)]), "<b>Ș</b>tiință");
         assert_eq!(highlight_markup("ab", &[(1, 9), (0, 1)]), "<b>a</b>b");
+    }
+
+    /// Cancelling a one-shot timer after it has fired (its id is still held
+    /// until the message it sent is handled) must do nothing, where
+    /// `SourceId::remove` panics; and a pending one must not fire.
+    #[test]
+    fn a_timer_that_already_fired_can_be_cancelled() {
+        use std::{cell::Cell, rc::Rc, time::Duration};
+        let context = glib::MainContext::default();
+        let fired = Rc::new(Cell::new(0));
+        let count = fired.clone();
+        let done = glib::timeout_add_local_once(Duration::from_millis(1), move || {
+            count.set(count.get() + 1);
+        });
+        let started = std::time::Instant::now();
+        while fired.get() == 0 {
+            context.iteration(false);
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timer never fired"
+            );
+        }
+        // The source is gone now, the id is stale: the old code panicked here.
+        cancel_timer(done);
+        // A pending timer is cancelled and never fires.
+        let count = fired.clone();
+        let pending = glib::timeout_add_local_once(Duration::from_millis(30), move || {
+            count.set(count.get() + 1);
+        });
+        cancel_timer(pending);
+        let until = std::time::Instant::now() + Duration::from_millis(120);
+        while std::time::Instant::now() < until {
+            context.iteration(false);
+        }
+        assert_eq!(fired.get(), 1);
     }
 }

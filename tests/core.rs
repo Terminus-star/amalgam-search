@@ -32,6 +32,23 @@ fn matches(q: &str, name: &str) -> bool {
     Query::parse(q).unwrap().matches(&e(name))
 }
 
+/// `video:` is for videos: `.ts` is mostly TypeScript on a computer used for
+/// programming (it was 25,783 of 27,597 matches on one real index), so it is
+/// not in the list; the other transport-stream extensions are, and `ext:ts`
+/// still finds either.
+#[test]
+fn video_filter_leaves_out_typescript() {
+    for video in [
+        "a.mp4", "A.WEBM", "clip.mkv", "cam.mts", "cam.m2ts", "old.avi",
+    ] {
+        assert!(matches("video:", video), "{video}");
+    }
+    for other in ["index.d.ts", "app.ts", "notes.txt", "song.mp3"] {
+        assert!(!matches("video:", other), "{other}");
+    }
+    assert!(matches("ext:ts", "app.ts"));
+}
+
 #[test]
 fn everything_precedence() {
     assert!(matches("apple banana | orange", "apple orange"));
