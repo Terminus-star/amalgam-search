@@ -389,6 +389,50 @@ fn subtree_reconciliation_matches_fresh_walk() {
     let fresh = index::scan(&roots, &cache, 2);
     assert_eq!(new.entries.entries(), fresh.entries.entries());
 }
+/// A changed path that is a link to a folder is indexed as the link and not
+/// entered, as a full walk does. (walkdir follows a link that starts a walk;
+/// Wine's `dosdevices/z:` points at `/`, and following it indexed ~700,000
+/// entries of other folders.)
+#[test]
+fn a_changed_link_to_a_folder_is_not_entered() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("files");
+    let outside = t.path().join("outside");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    fs::write(root.join("a/one.txt"), b"1").unwrap();
+    fs::write(outside.join("sub/other.txt"), b"2").unwrap();
+    let cache = store::prepare(&t.path().join("cache")).unwrap();
+    let config = amalgam_search::config::IndexConfig::from_roots(std::slice::from_ref(&root));
+    let saved = index::scan(std::slice::from_ref(&root), &cache, 1);
+    store::save(&cache, &saved).unwrap();
+    let current = store::load(&cache).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("drive")).unwrap();
+    let changed: BTreeSet<PathBuf> = [root.join("drive")].into_iter().collect();
+    let update = service::reconcile_delta(
+        &current,
+        &changed,
+        &config,
+        &cache,
+        &|| false,
+        &|_| {},
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    // The saved table plus the delta, as one table.
+    let merged = update.snapshot.compacted();
+    let fresh = index::scan(std::slice::from_ref(&root), &cache, 2);
+    assert_eq!(merged.entries.entries(), fresh.entries.entries());
+    assert!(
+        !merged
+            .entries
+            .entries()
+            .iter()
+            .any(|e| e.path.ends_with(b"other.txt")),
+        "the link was entered"
+    );
+}
 /// Updates into a delta, over several rounds, give the same index as a
 /// fresh walk; so does loading it back (saved index plus `delta.log`), and
 /// saving merges the delta in and removes the log.

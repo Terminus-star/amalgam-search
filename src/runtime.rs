@@ -708,6 +708,9 @@ impl Worker {
             && current.saved_at > 0
             && current.config == config.fingerprint();
         let mut full = !quick;
+        // A quick check made only to catch what monitoring missed: it leaves
+        // the watches alone and the pending event paths for the next update.
+        let mut check = false;
         let mut changed = BTreeSet::new();
         let mut dirty: Option<Instant> = None;
         // Changes since the last save. Full scans save at once; smaller
@@ -856,9 +859,23 @@ impl Worker {
                     }
                 }
             }
-            let degraded = !state.read().unwrap().status.watch_errors.is_empty();
-            if overflow.swap(false, Ordering::Relaxed) || (degraded && time >= fallback) {
+            // Monitoring that can miss changes: no watcher at all, or a folder
+            // refused for a reason other than permission (the watch limit).
+            // Folders nobody can read are listed in the status bar but are
+            // no reason to look again: a scan cannot read them either.
+            let degraded = match &watcher {
+                Some(watcher) => watcher.needs_fallback(),
+                None => !state.read().unwrap().status.watch_errors.is_empty(),
+            };
+            if overflow.swap(false, Ordering::Relaxed) {
+                // Events were dropped: any folder may have changed.
                 full = true;
+                fallback = time + config.fallback_rescan_seconds;
+            } else if degraded && time >= fallback {
+                // The same check as after a restart: only folders whose date
+                // (or kernel change record) differs are read again.
+                quick = true;
+                check = !full;
                 fallback = time + config.fallback_rescan_seconds;
             }
             let wait = Duration::from_millis(config.event_debounce_ms).max(update_cost * 10);
@@ -869,6 +886,7 @@ impl Worker {
             }
             if !held && (full || quick || ready) {
                 quick &= !full;
+                check &= quick;
                 if unloaded {
                     current = self.loader.get(state)?;
                     unloaded = false;
@@ -904,6 +922,7 @@ impl Worker {
                 };
                 let update_started = Instant::now();
                 if (full || quick)
+                    && !check
                     && let Some(watcher) = &watcher
                 {
                     sweep = watcher.begin_sweep();
@@ -913,7 +932,13 @@ impl Worker {
                         watcher.add(folder, sweep);
                     }
                 };
-                let hook: index::WatchHook = watcher.as_ref().map(|_| &add_watch as &dyn Fn(&Path));
+                // A quick scan skips the watch of a subtree it finds unchanged,
+                // so one that ended a sweep would drop those watches: the
+                // periodic check does not touch them at all.
+                let hook: index::WatchHook = watcher
+                    .as_ref()
+                    .filter(|_| !check)
+                    .map(|_| &add_watch as &dyn Fn(&Path));
                 // Asked before reading, so nothing that changes meanwhile is
                 // missed next time. A root the helper cannot answer for is
                 // checked by date, as before.
@@ -1001,7 +1026,7 @@ impl Worker {
                     })
                 };
                 if let Some(watcher) = &watcher {
-                    if (full || quick) && next.is_some() {
+                    if (full || quick) && !check && next.is_some() {
                         watcher.finish_sweep(sweep);
                     }
                     let (mut errors, failed) = watcher.errors();
@@ -1104,8 +1129,13 @@ impl Worker {
                     }
                     full = false;
                     quick = false;
-                    changed.clear();
-                    dirty = None;
+                    // Event paths that came in before the check were not read
+                    // by it (it looks at dates): the next update takes them.
+                    if !check {
+                        changed.clear();
+                        dirty = None;
+                    }
+                    check = false;
                 } else {
                     full = true;
                     state.write().unwrap().status.scanning = false;

@@ -453,8 +453,13 @@ pub fn scan_into(
             } else {
                 1 - depth
             };
+            // walkdir follows a link given as the start of a walk even with
+            // `follow_links(false)`. Only a configured root may be one; a
+            // changed path that is a link (Wine's `dosdevices/z:` points at
+            // `/`) is indexed as the link and never entered.
             for item in WalkDir::new(&path)
                 .follow_links(false)
+                .follow_root_links(path == root)
                 .max_depth(max_depth)
                 .sort_by_file_name()
                 .into_iter()

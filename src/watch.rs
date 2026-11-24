@@ -48,6 +48,10 @@ struct Map {
     sweep: u32,
     errors: Vec<String>,
     failed: usize,
+    /// Failures that can hide changes (the watch limit, no memory), not the
+    /// folders that cannot be read at all: nothing can be indexed in those
+    /// either, so a periodic check finds nothing there.
+    lost: usize,
 }
 impl Map {
     fn forget(&mut self, watches: &mut Watches, root: &Path) {
@@ -191,6 +195,7 @@ impl Watcher {
         map.sweep = map.sweep.wrapping_add(1);
         map.errors.clear();
         map.failed = 0;
+        map.lost = 0;
         map.sweep
     }
 
@@ -217,6 +222,12 @@ impl Watcher {
             }
             Err(e) => {
                 map.failed += 1;
+                if !matches!(
+                    e.raw_os_error(),
+                    Some(libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOTDIR)
+                ) {
+                    map.lost += 1;
+                }
                 if map.errors.len() < 5 {
                     let hint = if e.raw_os_error() == Some(libc::ENOSPC) {
                         " (folder watch limit reached; raise fs.inotify.max_user_watches)"
@@ -249,6 +260,13 @@ impl Watcher {
 
     pub fn count(&self) -> usize {
         self.map.lock().unwrap().by_path.len()
+    }
+
+    /// Whether a folder could not be watched for a reason that can hide
+    /// changes (the watch limit), so a periodic check is worth making.
+    /// Folders without read permission do not count.
+    pub fn needs_fallback(&self) -> bool {
+        self.map.lock().unwrap().lost > 0
     }
 
     /// Watch failures since the last sweep began, with a total count.
@@ -319,5 +337,30 @@ mod tests {
         watcher.finish_sweep(sweep);
         assert_eq!(watcher.count(), 1);
         drop(watcher);
+    }
+
+    /// Only a refusal that can hide changes asks for a periodic check; a
+    /// folder nobody can read (permission denied) or that has gone does not.
+    #[test]
+    fn unreadable_folders_do_not_ask_for_a_periodic_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let locked = temp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let watcher = Watcher::new(|_| {}).unwrap();
+        let sweep = watcher.begin_sweep();
+        watcher.add(&locked, sweep);
+        watcher.add(&temp.path().join("gone"), sweep);
+        // Root can read the locked folder, so only the missing one failed.
+        assert_eq!(watcher.errors().1, if watcher.count() == 1 { 1 } else { 2 });
+        assert!(!watcher.needs_fallback());
+        // A name too long for the file system is not a permission problem.
+        watcher.add(&temp.path().join("x".repeat(300)), sweep);
+        assert!(watcher.needs_fallback());
+        // A new sweep starts counting again.
+        watcher.begin_sweep();
+        assert!(!watcher.needs_fallback());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
