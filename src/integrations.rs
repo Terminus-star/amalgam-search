@@ -66,21 +66,60 @@ impl Locations {
         }
     }
 }
-/// `ams` when that name on the PATH is this program, else the full
-/// path of this program (a portable install outside the PATH).
+/// The folders a desktop session always has on its PATH: where packages and
+/// `make install` put programs. A shell's PATH often has more (`~/.local/bin`,
+/// say), but the entries are run by the file manager, which the desktop
+/// started with its own PATH.
+const SESSION_BIN: [&str; 2] = ["/usr/local/bin", "/usr/bin"];
+/// `ams` when that name in a `SESSION_BIN` folder is this program, else the
+/// full path of this program (a per-user or portable install). The PATH of
+/// the process adding the entries is not asked: a bare `ams` that only that
+/// shell can find would not start from the file manager.
 fn program() -> PathBuf {
     let Ok(current) = std::env::current_exe().and_then(fs::canonicalize) else {
         return PathBuf::from("ams");
     };
-    let on_path = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path)
-            .any(|dir| fs::canonicalize(dir.join("ams")).is_ok_and(|p| p == current))
-    });
-    if on_path {
+    let folders: Vec<PathBuf> = SESSION_BIN.iter().map(PathBuf::from).collect();
+    program_in(&current, &folders)
+}
+fn program_in(current: &Path, session_bin: &[PathBuf]) -> PathBuf {
+    let found = session_bin
+        .iter()
+        .any(|dir| fs::canonicalize(dir.join("ams")).is_ok_and(|p| p == current));
+    if found {
         PathBuf::from("ams")
     } else {
-        current
+        current.to_path_buf()
     }
+}
+/// The desktop-file ID of Amalgam Search's application entry, relative to a
+/// data directory.
+const APP_ENTRY: &str = "applications/io.github.terminus_star.Amalgam.desktop";
+/// The icon the project ships, for when the application entry names none.
+const DEFAULT_ICON: &str = "amalgam-search";
+/// The icon Amalgam Search has on the desktop: the `Icon=` of its application
+/// entry (the user's own copy, which is what the menu editor saves, before
+/// the system's), else the project's icon. The entries added to file managers
+/// show the same one.
+fn app_icon(at: &Locations) -> String {
+    std::iter::once(&at.data_home)
+        .chain(&at.data_dirs)
+        .find_map(|dir| icon_of(&fs::read_to_string(dir.join(APP_ENTRY)).ok()?))
+        .unwrap_or_else(|| DEFAULT_ICON.to_owned())
+}
+/// The `Icon=` (a name or a path) of the `[Desktop Entry]` group, if it has
+/// one on a single plain line.
+fn icon_of(entry: &str) -> Option<String> {
+    let mut in_group = false;
+    for line in entry.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_group = line == "[Desktop Entry]";
+        } else if in_group && let Some(icon) = line.strip_prefix("Icon=") {
+            let icon = icon.trim();
+            return (!icon.is_empty() && !icon.contains(char::is_control)).then(|| icon.to_owned());
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,15 +231,18 @@ impl Manager {
                 false,
             ),
             // Recent KDE versions only read executable service menus here.
-            Self::Dolphin => (
-                format!(
-                    "[Desktop Entry]\nType=Service\nMimeType=inode/directory;\nActions=search;\n\
-                     X-KDE-Priority=TopLevel\nX-KDE-StartupNotify=false\n\n\
-                     [Desktop Action search]\nName={NAME}\nIcon=amalgam-search\n\
-                     Exec={program} show --in %f\n"
-                ),
-                true,
-            ),
+            Self::Dolphin => {
+                let icon = app_icon(at);
+                (
+                    format!(
+                        "[Desktop Entry]\nType=Service\nMimeType=inode/directory;\nActions=search;\n\
+                         X-KDE-Priority=TopLevel\nX-KDE-StartupNotify=false\n\n\
+                         [Desktop Action search]\nName={NAME}\nIcon={icon}\n\
+                         Exec={program} show --in %f\n"
+                    ),
+                    true,
+                )
+            }
             Self::Thunar => (thunar_with_action(at, &file, &program)?, false),
         };
         let parent = file.parent().context("No folder for the menu entry")?;
@@ -364,6 +406,100 @@ mod tests {
             "{text}"
         );
         assert!(text.trim_end().ends_with("</action>\n</actions>"), "{text}");
+    }
+    /// The program is a bare `ams` only where every session finds it; a copy
+    /// reachable only through the installing shell's PATH (`~/.local/bin`)
+    /// gets its full path, because Dolphin does not have that PATH.
+    #[test]
+    fn the_program_is_bare_only_in_the_sessions_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let (session, home, opt) = (
+            temp.path().join("usr/bin"),
+            temp.path().join("home/.local/bin"),
+            temp.path().join("opt"),
+        );
+        for dir in [&session, &home, &opt] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let folders = [session.clone()];
+        // In a session folder: the bare name.
+        fs::write(session.join("ams"), "x").unwrap();
+        let installed = fs::canonicalize(session.join("ams")).unwrap();
+        assert_eq!(program_in(&installed, &folders), PathBuf::from("ams"));
+        // Through a link there (`/usr/local/bin/ams` -> elsewhere): the bare name.
+        fs::write(opt.join("ams"), "y").unwrap();
+        let linked = temp.path().join("usr/local/bin");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(opt.join("ams"), linked.join("ams")).unwrap();
+        let target = fs::canonicalize(opt.join("ams")).unwrap();
+        assert_eq!(
+            program_in(&target, std::slice::from_ref(&linked)),
+            PathBuf::from("ams")
+        );
+        // Only in the user's own folder, not a session folder: the full path.
+        fs::write(home.join("ams"), "z").unwrap();
+        let own = fs::canonicalize(home.join("ams")).unwrap();
+        assert_eq!(program_in(&own, &folders), own);
+        // A different program with that name in the session folder: the full path.
+        assert_eq!(program_in(&own, &[session]), own);
+    }
+    #[test]
+    fn the_icon_is_the_desktop_entry_groups() {
+        assert_eq!(
+            icon_of("[Desktop Entry]\nIcon=system-search\n").as_deref(),
+            Some("system-search")
+        );
+        assert_eq!(
+            icon_of("[Desktop Entry]\nIcon[de]=suche\nIcon = x\nIcon=/opt/a b/ams.png \n")
+                .as_deref(),
+            Some("/opt/a b/ams.png"),
+            "translations are not it, and the value is trimmed"
+        );
+        assert_eq!(
+            icon_of("[Desktop Action Show]\nIcon=other\n[Desktop Entry]\nName=a\n"),
+            None,
+            "another group's Icon does not count"
+        );
+        assert_eq!(icon_of("[Desktop Entry]\nIcon=\n"), None);
+        assert_eq!(icon_of("[Desktop Entry]\nIcon=a\u{7}b\n"), None);
+    }
+    /// Dolphin's entry shows the icon of Amalgam Search's application entry:
+    /// the user's copy, then the system's, then the project's own.
+    #[test]
+    fn dolphin_shows_the_application_entrys_icon() {
+        let temp = tempfile::tempdir().unwrap();
+        let at = locations(temp.path());
+        let installed_icon = |at: &Locations| {
+            Manager::Dolphin.install(at).unwrap();
+            let text = fs::read_to_string(Manager::Dolphin.user_file(at)).unwrap();
+            let icon = text
+                .lines()
+                .find_map(|l| l.strip_prefix("Icon="))
+                .map(str::to_owned);
+            icon.unwrap_or_default()
+        };
+        assert_eq!(
+            installed_icon(&at),
+            "amalgam-search",
+            "no application entry"
+        );
+        let write = |dir: &Path, icon: &str| {
+            let file = dir.join(APP_ENTRY);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(
+                file,
+                format!("[Desktop Entry]\nName=Amalgam Search\nIcon={icon}\n"),
+            )
+            .unwrap();
+        };
+        write(&temp.path().join("system-data"), "system-icon");
+        assert_eq!(installed_icon(&at), "system-icon", "the system's entry");
+        write(&temp.path().join("data"), "system-search");
+        assert_eq!(
+            installed_icon(&at),
+            "system-search",
+            "the user's own copy wins"
+        );
     }
     #[test]
     fn system_entries_and_program_quoting() {
