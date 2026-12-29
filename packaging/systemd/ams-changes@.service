@@ -18,12 +18,13 @@ UMask=0077
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 
-# Filesystem: everything read-only; only the allowlisted NTFS device readable.
+# Filesystem: everything read-only; no device readable here. The drop-in
+# ams-changes@.service.d/devices.conf, written by install-changes-helper.sh
+# from the allowlist, adds a DeviceAllow= line for each allowlisted NTFS device.
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 DevicePolicy=closed
-DeviceAllow=/dev/mapper/windows r
 
 # No network, no other address families, no new namespaces.
 PrivateNetwork=yes

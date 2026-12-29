@@ -117,6 +117,23 @@ Choose one of these, or neither:
 Enabling both is only useful if you want the index to keep running after the window
 quits.
 
+## Faster start-up checks (optional root helper)
+
+The small root helper `ams-changes` lets the index ask btrfs which folders changed since it
+last ran, and read NTFS volumes' file records directly, instead of walking every folder.
+Without it everything still works, only the check after a restart is slower.
+
+```sh
+cargo build --release --bin ams-changes
+sudo packaging/systemd/install-changes-helper.sh
+```
+
+The script installs the helper to `/usr/local/libexec`, its systemd socket and service, and adds
+you to `/etc/amalgam-search/changes.conf`: your uid, your home folder if it is on btrfs, and each
+NTFS volume you own and say yes to. Each user of the machine runs it once; it only adds lines, and
+the helper answers each user only about folders that user owns. Run it again after editing the
+file by hand, so the service may read the NTFS devices it lists.
+
 ## File manager integration
 
 The package installs a **Search Here with Amalgam Search** entry for folders in Nemo

@@ -50,8 +50,9 @@ fn main() {
         ("empty:", Sort::Name),
         ("folder:", Sort::Items),
     ] {
+        let home = format!("{}/", std::env::var("HOME").unwrap_or_default());
         let request = SearchRequest {
-            query: query.into(),
+            query: query.replace("~/", &home),
             limit: 100,
             sort,
             ..Default::default()
