@@ -46,6 +46,7 @@ fn serve(input: &mut impl BufRead) -> Result<Answer> {
                     folder.display()
                 );
             }
+            owned_by(&folder, uid)?;
             let (generation, folders) = btrfs::changed_folders(&folder, since)?;
             Ok(Answer::Folders {
                 generation,
@@ -60,6 +61,7 @@ fn serve(input: &mut impl BufRead) -> Result<Answer> {
                 .with_context(|| {
                     format!("{} is not an NTFS mount in the allowlist", mount.display())
                 })?;
+            owned_by(&mount, uid)?;
             same_volume(&mount, device)?;
             sync(&mount)?;
             Ok(Answer::Records(ntfs::read_ordered(device)?))
@@ -90,6 +92,18 @@ fn peer_uid(socket: BorrowedFd<'_>) -> Result<u32> {
     Ok(cred.uid)
 }
 
+/// Every listed user may ask, so each one only gets answers about a folder
+/// they own: otherwise a second user could list the changes in your home.
+fn owned_by(path: &Path, uid: u32) -> Result<()> {
+    let owner = std::fs::metadata(path)
+        .with_context(|| format!("{}", path.display()))?
+        .uid();
+    if owner != uid {
+        bail!("{} belongs to uid {owner}, not to uid {uid}", path.display());
+    }
+    Ok(())
+}
+
 /// The allowlisted device really is the filesystem mounted there, so a stale
 /// or edited rule cannot make the helper read some other disk.
 fn same_volume(mount: &Path, device: &Path) -> Result<()> {
@@ -116,4 +130,18 @@ fn sync(mount: &Path) -> Result<()> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owner_gets_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        assert!(owned_by(dir.path(), me).is_ok());
+        let err = owned_by(dir.path(), me + 1).unwrap_err().to_string();
+        assert!(err.contains(&format!("not to uid {}", me + 1)), "{err}");
+    }
 }
